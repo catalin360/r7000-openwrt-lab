@@ -55,7 +55,9 @@ logread | grep r7000-ro4
 brctl show
 ```
 
-An interrupted start after the persistent starting marker is created inhibits another attempt. The marker clears after the startup checks pass. This guard cannot prevent a later runtime crash. Inspect logs over Ethernet and fix the cause before manually clearing /opt/r7000/ro4/starting. Prefer a clean boot over unloading the dual-radio module.
+Beta 1 enables TX AMPDU eligibility for TID 6 only on 5 GHz. Check the startup log for the readback result. TID 7 keeps its previous setting.
+
+**Boot recovery can reboot the router once.** Patch 06 counts incomplete starts in the persistent marker. A first failed boot with a new marker and no ready signal saves a local failure log and requests one reboot. An existing marker prevents another automatic reboot. Two incomplete attempts inhibit further starts. Treat the local failure log as sensitive. The marker clears after the startup checks pass. This guard cannot prevent a later runtime crash. Inspect logs over Ethernet and fix the cause before manually clearing /opt/r7000/ro4/starting. Prefer a clean boot over unloading the dual-radio module.
 
 To disable and stop the AP:
 

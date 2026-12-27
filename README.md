@@ -1,5 +1,7 @@
 # Netgear R7000 wireless lab for OpenWrt
 
+**[Beta 1 release notes and test evidence](BETA1.md)**
+
 Experimental downstream patches for [Northstar Broadcom Revival](https://github.com/umair-gititall/northstar-broadcom-revival) by Umair. The goal is to make the two BCM4360 radios on the original R7000 usable under OpenWrt and understand their failure modes.
 
 **Lab only.** A router rebooted during diagnostic queries. Keep wired management and a tested recovery path available. The default R7000 guard stays in place. A separate [opt-in Romanian lab service](RO4.md) can start 5 GHz alone or both radios on boot. This project ships source changes only. It contains no firmware, vendor binaries, credentials or board calibration data.
@@ -18,6 +20,7 @@ Experimental downstream patches for [Northstar Broadcom Revival](https://github.
 3. [RO/4 startup](03-ro4-boot.patch) selects the country revision before bringing up the 5 GHz AP and verifies 80 MHz on channel 36.
 4. [Dual-radio startup](04-dual-radio.patch) optionally adds channel 6 at 20 MHz with its own SSID, WPA2 passphrase and BSSID.
 5. [Software queue diagnostics](05-software-queues.patch) track queue depth, allocation failures and transmit handoffs. See [measurements and station transitions](QUEUES.md).
+6. [Beta 1 startup](06-beta1-startup.patch) enables TX AMPDU eligibility for TID 6 on 5 GHz and adds a bounded boot retry. See [measurements and optional tools](BETA1.md).
 
 [Benchmarks and reboot investigation](LAB.md) cover the measurements, their limitations and a proposed comparison.
 
@@ -36,6 +39,8 @@ for patch in "$patches"/0*.patch; do
     git apply "$patch"
 done
 sh tests/r7000.sh
+sh "$patches/tests/beta1.sh" "$PWD"
+sh "$patches/optional/test_band_move.sh"
 cc tests/dma_segments.c -o dma-test
 ./dma-test
 ```

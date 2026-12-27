@@ -1,0 +1,176 @@
+--- a/wl_lab_dma.h
++++ b/wl_lab_dma.h
+@@ -13,4 +13,5 @@
+ enum wl_lab_op { WLQ_IN, WLQ_HEAD, WLQ_OUT, WLQ_TAIL, WLQ_FLUSH, WLQ_DELETE };
+ void wl_lab_queue(const void *queue, unsigned int depth, unsigned int limit,
+ 		  unsigned int prec_full, enum wl_lab_op op);
++void wl_lab_trace(const void *queue, const void *packet, unsigned int depth, char op);
+ #endif
+--- a/wl_shadow_debug.c
++++ b/wl_shadow_debug.c
+@@ -320,3 +320,126 @@
+ static const struct kernel_param_ops lab_queues_ops = { .get = lab_queues_get };
+ module_param_cb(lab_queues, &lab_queues_ops, NULL, 0400);
+ MODULE_PARM_DESC(lab_queues, "Software queue snapshots and netdev handoff events");
++
++/* Short opt-in trace for quiet station transitions. No packet contents,
++ * addresses, client identifiers or sequence numbers are exported. */
++#include <linux/jiffies.h>
++#include <linux/spinlock.h>
++
++static bool lab_trace_enable;
++
++static DEFINE_SPINLOCK(trace_guard);
++static struct trace_record {
++	u64 ms;
++	unsigned int id, slot, depth, tagged;
++	char op;
++} records[28];
++static struct trace_cookie {
++	const void *pkt;
++	unsigned int id, slot;
++} cookies[64];
++static unsigned int trace_id, trace_next, trace_count, trace_overflow;
++
++static int lab_enable_set(const char *val, const struct kernel_param *kp)
++{
++	bool enable;
++	unsigned long flags;
++
++	if (kstrtobool(val, &enable))
++		return -EINVAL;
++	spin_lock_irqsave(&trace_guard, flags);
++	memset(cookies, 0, sizeof(cookies));
++	if (enable)
++		trace_next = trace_count = trace_overflow = 0;
++	WRITE_ONCE(lab_trace_enable, enable);
++	spin_unlock_irqrestore(&trace_guard, flags);
++	return 0;
++}
++static const struct kernel_param_ops enable_ops = {
++	.set = lab_enable_set, .get = param_get_bool,
++};
++module_param_cb(lab_trace_enable, &enable_ops, &lab_trace_enable, 0600);
++
++void wl_lab_trace(const void *queue, const void *packet, unsigned int depth,
++		  char op)
++{
++	unsigned long flags;
++	unsigned int i, slot = 32;
++	struct trace_cookie *c = NULL;
++	struct trace_record *r;
++	u32 tag;
++
++	if (!READ_ONCE(lab_trace_enable) || !packet)
++		return;
++	if (queue) {
++		for (i = 0; i < ARRAY_SIZE(lab_q); i++)
++			if (READ_ONCE(lab_q[i].key) == (unsigned long)queue) {
++				slot = i;
++				break;
++			}
++	}
++	spin_lock_irqsave(&trace_guard, flags);
++	if (!lab_trace_enable)
++		goto done;
++	for (i = 0; i < ARRAY_SIZE(cookies); i++) {
++		if (cookies[i].pkt == packet) {
++			c = &cookies[i];
++			break;
++		}
++		if (!cookies[i].pkt && !c)
++			c = &cookies[i];
++	}
++	if (!queue && (!c || !c->pkt))
++		goto done;
++	if (!c) {
++		trace_overflow++;
++		goto done;
++	}
++	if (!c->pkt) {
++		c->pkt = packet;
++		c->id = ++trace_id;
++	}
++	if (queue)
++		c->slot = slot;
++	/* Same packet tag word as the vendor PS free path. */
++	memcpy(&tag, (const u8 *)packet + WL236_SK_BUFF_CB, sizeof(tag));
++	r = &records[trace_next];
++	r->ms = jiffies_to_msecs(jiffies - INITIAL_JIFFIES);
++	r->op = op;
++	r->slot = c->slot;
++	r->id = c->id;
++	r->depth = depth;
++	r->tagged = !!(tag & 0x400);
++	trace_next = (trace_next + 1) % ARRAY_SIZE(records);
++	if (trace_count < ARRAY_SIZE(records))
++		trace_count++;
++	if (!queue)
++		c->pkt = NULL;
++done:
++	spin_unlock_irqrestore(&trace_guard, flags);
++}
++
++static int lab_trace_get(char *buf, const struct kernel_param *kp)
++{
++	unsigned int i, count, next, overflow;
++	unsigned long flags;
++	struct trace_record snapshot[ARRAY_SIZE(records)];
++	int n;
++
++	spin_lock_irqsave(&trace_guard, flags);
++	memcpy(snapshot, records, sizeof(records));
++	count = trace_count;
++	next = trace_next;
++	overflow = trace_overflow;
++	spin_unlock_irqrestore(&trace_guard, flags);
++	n = scnprintf(buf, PAGE_SIZE, "overflow=%u\nms id slot op depth tag400\n", overflow);
++	for (i = 0; i < count; i++) {
++		struct trace_record *r = &snapshot[(next + ARRAY_SIZE(records) - count + i) % ARRAY_SIZE(records)];
++
++		n += scnprintf(buf + n, PAGE_SIZE - n, "%llu %u %u %c %u %u\n",
++			       r->ms, r->id, r->slot, r->op, r->depth, r->tagged);
++	}
++	return n;
++}
++static const struct kernel_param_ops lab_trace_ops = { .get = lab_trace_get };
++module_param_cb(lab_ampdu_trace, &lab_trace_ops, NULL, 0400);
+--- a/vendor/shared/linux_osl.c
++++ b/vendor/shared/linux_osl.c
+@@ -985,6 +985,7 @@
+ 
+ 	skb = (struct sk_buff*) p;
+ 
++	wl_lab_trace(NULL, p, 0, send ? 'F' : 'R');
+ 	if (send && osh->pub.tx_fn)
+ 		osh->pub.tx_fn(osh->pub.tx_ctx, p, 0);
+ 
+--- a/vendor/shared/bcmutils.c
++++ b/vendor/shared/bcmutils.c
+@@ -804,6 +804,8 @@
+ 
+ 	pq->len++;
+ 	wl_lab_queue(pq, pq->len, pq->max, pktq_pfull(pq, prec), WLQ_IN);
++	if (pq->max == 512)
++		wl_lab_trace(pq, p, pq->len, 'I');
+ 
+ 	if (pq->hi_prec < prec)
+ 		pq->hi_prec = (uint8)prec;
+@@ -833,6 +835,8 @@
+ 
+ 	pq->len++;
+ 	wl_lab_queue(pq, pq->len, pq->max, pktq_pfull(pq, prec), WLQ_HEAD);
++	if (pq->max == 512)
++		wl_lab_trace(pq, p, pq->len, 'H');
+ 
+ 	if (pq->hi_prec < prec)
+ 		pq->hi_prec = (uint8)prec;
+@@ -860,6 +864,8 @@
+ 
+ 	pq->len--;
+ 	wl_lab_queue(pq, pq->len, pq->max, 0, WLQ_OUT);
++	if (pq->max == 512)
++		wl_lab_trace(pq, p, pq->len, 'O');
+ 
+ 	PKTSETLINK(p, NULL);
+ 

@@ -1,0 +1,68 @@
+--- a/files/usr/lib/broadcom-wl/r7000-ro4
++++ b/files/usr/lib/broadcom-wl/r7000-ro4
+@@ -119,6 +119,14 @@
+     w wpa_auth 128
+     w ssid "$name"
+     if [ "$iface" = eth4 ]; then w frameburst 1; fi
++    # Enable new TX Block Ack agreements for interactive traffic on 5 GHz only.
++    if [ "$iface" = eth4 ]; then
++        if w ampdu_tid 6 1 && w ampdu_tid 6 | grep -qx 'AMPDU for tid 6: 1'; then
++            logger -t r7000-ro4 '5 GHz TX AMPDU enabled for TID 6'
++        else
++            logger -t r7000-ro4 'TID 6 setup failed, continuing radio startup'
++        fi
++    fi
+     check_radio
+     [ "$(w wsec)" = 4 ]
+     w wpa_auth | grep -q '0x80 WPA2-PSK'
+@@ -130,7 +138,14 @@
+     [ "$(cat /tmp/sysinfo/board_name)" = netgear,r7000 ]
+     [ "$(uname -r)" = 6.12.122 ]
+     grep -qx "DISTRIB_REVISION='r33553-be3d18fc70'" /etc/openwrt_release
+-    [ ! -e "$pending" ] || { echo "Previous startup incomplete. Inspect before rearming."; return 1; }
++    # The marker holds the number of starts in a row that did not finish. One retry is allowed.
++    tries=0
++    if [ -e "$pending" ]; then
++        tries=$(cat "$pending")
++        [ "$tries" = 2 ] || tries=1         # empty: left by the version without a retry
++    fi
++    [ "$tries" -lt 2 ] || { echo "Two startups in a row incomplete. Inspect before rearming."; return 1; }
++    [ "$tries" = 0 ] || logger -t r7000-ro4 "Previous startup incomplete, trying once more"
+     [ ! -e /sys/module/wl ]
+     [ -d /sys/class/net/br-lan/bridge ]
+     [ ! -e /sys/class/net/eth4 ]
+@@ -160,7 +175,9 @@
+     cp "$bundle/libnvram-lab.so" vendor/libnvram/libnvram.so
+     export LD_LIBRARY_PATH="$PWD/userspace/uclibc-compat:$PWD/vendor/libshared:$PWD/vendor/libnvram"
+     trap 'cleanup; logger -t r7000-ro4 "Startup failed. Check /tmp/r7000-ro4.log"' EXIT
+-    touch "$pending"
++    echo $((tries + 1)) >"$pending.new"
++    sync
++    mv "$pending.new" "$pending"
+     sync
+     for d in $devices; do echo "$d" >"$pci/unbind"; done
+     echo "Loading diagnostic module"
+--- a/files/etc/init.d/r7000-ro4
++++ b/files/etc/init.d/r7000-ro4
+@@ -7,6 +7,21 @@
+     umask 077
+     /usr/lib/broadcom-wl/r7000-ro4 start >/tmp/r7000-ro4.log 2>&1
+ }
++# At boot only: if the first start fails without a crash, restart the router once.
++# "before" makes a restart loop impossible. The log of the failure is kept on flash.
++boot() {
++    m=/opt/r7000/ro4/starting
++    before=none
++    [ ! -e "$m" ] || before=present
++    start
++    [ -e "$m" ] || return 0
++    [ ! -f /tmp/radio/ready ] || return 0
++    (umask 077; { cat /tmp/r7000-ro4.log; dmesg | tail -n 200; } >/opt/r7000/ro4/last-failure.log)
++    sync
++    [ "$before" = none ] || return 0
++    logger -t r7000-ro4 "Startup failed, restarting once"
++    reboot
++}
+ stop() {
+     [ -f /tmp/radio/owned ] || return 0
+     /usr/lib/broadcom-wl/r7000-ro4 stop

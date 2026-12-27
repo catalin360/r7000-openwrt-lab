@@ -2,7 +2,7 @@
 
 Experimental downstream patches for [Northstar Broadcom Revival](https://github.com/umair-gititall/northstar-broadcom-revival) by Umair. The goal is to make the two BCM4360 radios on the original R7000 usable under OpenWrt and understand their failure modes.
 
-**Lab only.** A router rebooted during diagnostic queries. Keep wired management and a tested recovery path available. The R7000 init guard deliberately leaves wireless startup disabled. This project ships source changes only. It contains no firmware, vendor binaries, credentials or board calibration data.
+**Lab only.** A router rebooted during diagnostic queries. Keep wired management and a tested recovery path available. The default R7000 guard stays in place. A separate [opt-in Romanian lab service](RO4.md) can start the 5 GHz radio on boot. This project ships source changes only. It contains no firmware, vendor binaries, credentials or board calibration data.
 
 | Tested component | Lab configuration |
 | --- | --- |
@@ -15,6 +15,7 @@ Experimental downstream patches for [Northstar Broadcom Revival](https://github.
 
 1. [Board support and DMA changes](01-r7000.patch) map radios by PCI domain, guard startup, preserve vendor module metadata, check ABI assumptions, track DMA mappings and reserve coherent descriptor memory during probe. The second radio had failed during RX ring allocation. Preallocating seven 32 KiB blocks per radio allowed both devices to bind in the lab.
 2. [TX diagnostics](02-tx-diagnostics.patch) add three read-only counters at descriptor failure exits. This change leaves ring sizes and aggregation settings untouched.
+3. [RO/4 startup](03-ro4-boot.patch) selects the country revision before bringing up the 5 GHz AP and verifies 80 MHz on channel 36.
 
 [Benchmarks and reboot investigation](LAB.md) cover the measurements, their limitations and a proposed comparison.
 

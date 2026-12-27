@@ -1,0 +1,197 @@
+diff --git a/Makefile b/Makefile
+index adee6ad..6bbbcee 100644
+--- a/Makefile
++++ b/Makefile
+@@ -146,8 +146,10 @@ define Package/broadcom-wl/install
+ 	$(INSTALL_BIN) ./files/usr/sbin/broadcom-wl-ctl $(1)/usr/sbin/broadcom-wl-ctl
+ 	$(INSTALL_BIN) ./files/usr/sbin/broadcom-wl-leds $(1)/usr/sbin/broadcom-wl-leds
+ 	$(INSTALL_BIN) ./files/usr/lib/broadcom-wl/common.sh $(1)/usr/lib/broadcom-wl/common.sh
++	$(INSTALL_BIN) ./files/usr/lib/broadcom-wl/r7000-ro4 $(1)/usr/lib/broadcom-wl/r7000-ro4
+ 	$(INSTALL_BIN) ./files/lib/netifd/wireless/broadcom.sh $(1)/lib/netifd/wireless/broadcom.sh
+ 	$(INSTALL_BIN) ./files/etc/init.d/broadcom-wl $(1)/etc/init.d/broadcom-wl
++	$(INSTALL_BIN) ./files/etc/init.d/r7000-ro4 $(1)/etc/init.d/r7000-ro4
+ 	$(INSTALL_BIN) ./files/etc/init.d/broadcom-wl-leds $(1)/etc/init.d/broadcom-wl-leds
+ 	$(INSTALL_BIN) ./files/etc/init.d/broadcom-wl-buttond $(1)/etc/init.d/broadcom-wl-buttond
+ 	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/30-broadcom-wl $(1)/etc/hotplug.d/iface/30-broadcom-wl
+diff --git a/files/etc/init.d/r7000-ro4 b/files/etc/init.d/r7000-ro4
+new file mode 100755
+index 0000000..63946cd
+--- /dev/null
++++ b/files/etc/init.d/r7000-ro4
+@@ -0,0 +1,13 @@
++#!/bin/sh /etc/rc.common
++START=99
++STOP=10
++start() {
++    [ -f /opt/r7000/ro4/enabled ] || return 0
++    [ -f /tmp/radio/ready ] && return 0
++    umask 077
++    /usr/lib/broadcom-wl/r7000-ro4 start >/tmp/r7000-ro4.log 2>&1
++}
++stop() {
++    [ -f /tmp/radio/owned ] || return 0
++    /usr/lib/broadcom-wl/r7000-ro4 stop
++}
+diff --git a/files/usr/lib/broadcom-wl/r7000-ro4 b/files/usr/lib/broadcom-wl/r7000-ro4
+new file mode 100755
+index 0000000..2bc10d4
+--- /dev/null
++++ b/files/usr/lib/broadcom-wl/r7000-ro4
+@@ -0,0 +1,157 @@
++#!/bin/sh
++# R7000 only. This loader owns the two PCI radios on a cold lab boot.
++set -eu
++umask 077
++bundle=/opt/r7000/ro4
++runtime=/tmp/radio
++pending=$bundle/starting
++pci=/sys/bus/pci/drivers/bcma-pci-bridge
++devices="0000:01:00.0 0001:01:00.0"
++
++w() {
++    /lib/ld-musl-arm.so.1 "$runtime/userspace/uclibc-compat/wl" -i eth4 "$@"
++}
++
++check_radio() {
++    w country | grep -Fq '(RO/4)'
++    w chanspec | grep -q '^36/80 '
++}
++
++configure_radio() {
++    # Changing only the revision after RO/0 can leave the old channel list.
++    [ "$(w isup)" = 0 ]
++    w country | grep -Fq '(EU/66)'
++    echo "Selecting RO/4 on first initialization"
++    w country RO/4
++    w down
++    w country | grep -Fq '(RO/4)'
++    w ap 1
++    w band a
++    w nmode -1
++    w bw_cap 5g 7
++    w chanspecs -b 5 -w 80 | grep -q '^36/80 '
++    w chanspec 36/80
++    check_radio
++}
++
++cleanup() {
++    trap - EXIT
++    set +e
++    if [ -f "$runtime/owned" ]; then
++        brctl delif br-lan eth4 2>/dev/null
++        w bss down
++        w down
++        ip link set eth4 down
++        for proc in nas eapd; do
++            for pid in $(pidof "$proc"); do
++                if [ "$(readlink "/proc/$pid/cwd")" = "$runtime" ]; then
++                    kill "$pid"
++                fi
++            done
++        done
++        rm -f "$runtime/nv/libnvram/wl1_wpa_psk" "$runtime/nv/libnvram.override/wl1_wpa_psk" "$runtime/ready"
++    fi
++}
++
++stop_radio() {
++    [ -f "$runtime/owned" ] || return 0
++    cd "$runtime"
++    export LD_LIBRARY_PATH="$PWD/userspace/uclibc-compat:$PWD/vendor/libshared:$PWD/vendor/libnvram"
++    cleanup
++}
++
++start_radio() {
++    [ -f "$bundle/enabled" ] || return 0
++    [ "$(cat /tmp/sysinfo/board_name)" = netgear,r7000 ]
++    [ "$(uname -r)" = 6.12.122 ]
++    grep -qx "DISTRIB_REVISION='r33553-be3d18fc70'" /etc/openwrt_release
++    [ ! -e "$pending" ] || { echo "Previous startup incomplete. Inspect before rearming."; return 1; }
++    [ ! -e /sys/module/wl ]
++    [ -d /sys/class/net/br-lan/bridge ]
++    [ ! -e /sys/class/net/eth4 ]
++    [ ! -e "$runtime" ]
++    cd "$bundle"
++    sha256sum -c SHA256SUMS
++    [ -f psk ] && [ -f ssid ] || return 1
++    len=$(wc -c <psk)
++    [ "$len" -ge 8 ] && [ "$len" -le 63 ] || return 1
++    ssid=$(cat ssid)
++    [ -n "$ssid" ] && [ "${#ssid}" -le 32 ] || return 1
++    for d in $devices; do
++        [ "$(cat "$pci/$d/vendor")" = 0x14e4 ]
++        [ "$(cat "$pci/$d/device")" = 0x4360 ]
++    done
++    mkdir -m 700 "$runtime"
++    cd "$runtime"
++    mkdir -p nv/libnvram nv/libnvram.override
++    tar -xzf "$bundle/radio-tools.tgz"
++    cp "$bundle/libnvram-lab.so" vendor/libnvram/libnvram.so
++    export LD_LIBRARY_PATH="$PWD/userspace/uclibc-compat:$PWD/vendor/libshared:$PWD/vendor/libnvram"
++    trap 'cleanup; logger -t r7000-ro4 "Startup failed. Check /tmp/r7000-ro4.log"' EXIT
++    touch "$pending"
++    sync
++    for d in $devices; do echo "$d" >"$pci/unbind"; done
++    echo "Loading diagnostic module"
++    insmod "$bundle/wl.ko"
++    [ "$(basename "$(readlink -f /sys/class/net/eth4/device)")" = 0001:01:00.0 ]
++    touch owned
++    configure_radio
++    for dir in nv/libnvram nv/libnvram.override; do
++        for item in lan_ifname=br-lan lan_ifnames=eth4 wl1_unit=1 wl1_ifname=eth4 \
++            wl1_hwaddr="$(cat /sys/class/net/eth4/address)" wl1_ssid="$ssid" wl1_mode=ap \
++            wl1_akm=psk2 wl1_crypto=aes wl1_wep=disabled wl1_auth=0 wl1_auth_mode=none \
++            wl1_radio=1 wl1_bss_enabled=1 wl1_wpa_gtk_rekey=3600 wl1_country_code=RO \
++            wl1_country_rev=4 wl1_chanspec=36/80 wl1_bw_cap=7; do
++            printf %s "${item#*=}" >"$dir/${item%%=*}"
++        done
++        cp "$bundle/psk" "$dir/wl1_wpa_psk"
++    done
++    echo "Configuring WPA2 and channel 36/80"
++    w wsec 4
++    w wpa_auth 128
++    w txpwr1 -d 10
++    ip link set eth4 up
++    w up
++    w txpwr1 -d 10
++    w wsec 4
++    w wpa_auth 128
++    w ssid "$ssid"
++    w frameburst 1
++    check_radio
++    [ "$(w wsec)" = 4 ]
++    w wpa_auth | grep -q '0x80 WPA2-PSK'
++    w txpwr1 | grep -q '10.0 dbm.*Override is Off'
++    echo "Starting authentication on br-lan"
++    brctl addif br-lan eth4
++    setsid userspace/eapd/eapd -nas eth4 </dev/null >eapd.log 2>&1 &
++    sleep 1
++    setsid userspace/nas/nas </dev/null >nas.log 2>&1 &
++    sleep 3
++    for proc in eapd nas; do
++        found=0
++        for pid in $(pidof "$proc"); do
++            if [ "$(readlink "/proc/$pid/cwd")" = "$runtime" ]; then found=1; fi
++        done
++        [ "$found" = 1 ]
++    done
++    echo "Checking AP state"
++    check_radio
++    [ "$(w bss)" = up ]
++    w status | grep -q '80MHz'
++    [ "$(w wsec)" = 4 ]
++    w wpa_auth | grep -q '0x80 WPA2-PSK'
++    w country
++    w chanspec
++    w txpwr1
++    touch ready
++    rm -f "$pending"
++    sync
++    trap - EXIT
++    logger -t r7000-ro4 "5 GHz ready on channel 36/80 (RO/4)"
++}
++
++case "${1:-}" in
++    start) start_radio ;;
++    stop) stop_radio ;;
++    *) exit 2 ;;
++esac

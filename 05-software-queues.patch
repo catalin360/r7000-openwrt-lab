@@ -1,0 +1,303 @@
+--- a/wl_lab_dma.h
++++ b/wl_lab_dma.h
+@@ -4,4 +4,13 @@
+ void wl_lab_dma_record(unsigned long site, int rx, int no_map, int no_packet, int failed);
+ enum wl_tx_shortage { WL_TX32_FAST, WL_TX64_RAW, WL_TX64_FAST, WL_TX_PATHS };
+ void wl_lab_tx_shortage(enum wl_tx_shortage path);
++enum wl_lab_event {
++	WLQ_INPUT, WLQ_NO_FN, WLQ_XID, WLQ_COW_FAIL, WLQ_WRAP_FAIL,
++	WLQ_BUSY, WLQ_STOP, WLQ_WAKE, WLQ_ALLOC_FAIL, WLQ_ALLOC_WRAP_FAIL,
++	WLQ_EVENTS
++};
++void wl_lab_event(const char *name, enum wl_lab_event event);
++enum wl_lab_op { WLQ_IN, WLQ_HEAD, WLQ_OUT, WLQ_TAIL, WLQ_FLUSH, WLQ_DELETE };
++void wl_lab_queue(const void *queue, unsigned int depth, unsigned int limit,
++		  unsigned int prec_full, enum wl_lab_op op);
+ #endif
+--- a/wl_shadow_debug.c
++++ b/wl_shadow_debug.c
+@@ -224,3 +224,99 @@
+ static const struct kernel_param_ops lab_tx_ops = { .get = lab_tx_get };
+ module_param_cb(lab_tx, &lab_tx_ops, NULL, 0400);
+ MODULE_PARM_DESC(lab_tx, "DMA descriptor failure exits since module load");
++
++/* Fixed counters, no packet data, allocation or per-frame logging.
++ * A slot represents a queue address for this module lifetime. A reused
++ * address inherits historical counters. Never dereference a stored key. */
++struct lab_queue {
++	unsigned long key;
++	atomic_t depth, limit, peak, full, prec_full;
++	atomic_t in, head, out, tail, flush, deleted;
++};
++static struct lab_queue lab_q[32];
++static atomic_t lab_untracked = ATOMIC_INIT(0);
++static atomic_t lab_ev[3][WLQ_EVENTS];
++
++void wl_lab_event(const char *name, enum wl_lab_event event)
++{
++	unsigned int i = 2;
++
++	if (name && !strcmp(name, "eth3"))
++		i = 0;
++	else if (name && !strcmp(name, "eth4"))
++		i = 1;
++	atomic_inc(&lab_ev[i][event]);
++}
++
++void wl_lab_queue(const void *queue, unsigned int depth, unsigned int limit,
++		  unsigned int prec_full, enum wl_lab_op op)
++{
++	unsigned long key = (unsigned long)queue;
++	unsigned int i, start = (key >> 5) & 31;
++
++	for (i = 0; i < ARRAY_SIZE(lab_q); i++) {
++		struct lab_queue *q = &lab_q[(start + i) & 31];
++		unsigned long k = READ_ONCE(q->key);
++		int peak;
++
++		if (!k)
++			k = cmpxchg(&q->key, 0UL, key);
++		if (k && k != key)
++			continue;
++		atomic_set(&q->depth, depth);
++		switch (op) {
++		case WLQ_IN:
++		case WLQ_HEAD:
++			atomic_inc(op == WLQ_IN ? &q->in : &q->head);
++			atomic_set(&q->limit, limit);
++			peak = atomic_read(&q->peak);
++			while (peak < (int)depth &&
++			       !atomic_try_cmpxchg(&q->peak, &peak, depth))
++				;
++			if (depth >= limit)
++				atomic_inc(&q->full);
++			if (prec_full)
++				atomic_inc(&q->prec_full);
++			break;
++		case WLQ_OUT: atomic_inc(&q->out); break;
++		case WLQ_TAIL: atomic_inc(&q->tail); break;
++		case WLQ_FLUSH: atomic_inc(&q->flush); break;
++		case WLQ_DELETE: atomic_inc(&q->deleted); break;
++		}
++		return;
++	}
++	atomic_inc(&lab_untracked);
++}
++
++static int lab_queues_get(char *buf, const struct kernel_param *kp)
++{
++	unsigned int i, j;
++	int n = scnprintf(buf, PAGE_SIZE,
++		"untracked=%u\niface input no_fn xid cow_fail wrap_fail busy stop wake alloc_fail alloc_wrap_fail\n",
++		atomic_read(&lab_untracked));
++
++	for (i = 0; i < ARRAY_SIZE(lab_ev); i++) {
++		n += scnprintf(buf+n, PAGE_SIZE-n, "%s", i == 0 ? "eth3" : i == 1 ? "eth4" : "other");
++		for (j = 0; j < WLQ_EVENTS; j++)
++			n += scnprintf(buf+n, PAGE_SIZE-n, " %u", atomic_read(&lab_ev[i][j]));
++		n += scnprintf(buf+n, PAGE_SIZE-n, "\n");
++	}
++	n += scnprintf(buf+n, PAGE_SIZE-n,
++		"slot depth limit peak full prec_full in head out tail flush delete\n");
++	for (i = 0; i < ARRAY_SIZE(lab_q); i++) {
++		struct lab_queue *q = &lab_q[i];
++
++		if (!READ_ONCE(q->key))
++			continue;
++		n += scnprintf(buf+n, PAGE_SIZE-n,
++			"%u %u %u %u %u %u %u %u %u %u %u %u\n", i,
++			atomic_read(&q->depth), atomic_read(&q->limit), atomic_read(&q->peak),
++			atomic_read(&q->full), atomic_read(&q->prec_full),
++			atomic_read(&q->in), atomic_read(&q->head), atomic_read(&q->out),
++			atomic_read(&q->tail), atomic_read(&q->flush), atomic_read(&q->deleted));
++	}
++	return n;
++}
++static const struct kernel_param_ops lab_queues_ops = { .get = lab_queues_get };
++module_param_cb(lab_queues, &lab_queues_ops, NULL, 0400);
++MODULE_PARM_DESC(lab_queues, "Software queue snapshots and netdev handoff events");
+--- a/wl_shadow_netdev.c
++++ b/wl_shadow_netdev.c
+@@ -23,6 +23,7 @@
+ #include "wl_shadow_pci.h"
+ #include "wl_shadow_skb.h"
+ #include "wl_shadow.h"
++#include "wl_lab_dma.h"
+ 
+ /* Handful of interfaces at most, so a list beats a hash table here. */
+ static LIST_HEAD(wl_netdev_shadows);
+@@ -182,7 +183,9 @@
+ 	void *bskb;
+ 	int ret;
+ 
++	wl_lab_event(real->name, WLQ_INPUT);
+ 	if (!fn) {
++		wl_lab_event(real->name, WLQ_NO_FN);
+ 		kfree_skb(skb);
+ 		return NETDEV_TX_OK;
+ 	}
+@@ -193,6 +196,7 @@
+ 	 * wl_xid_roaming_frame() for the whole story.
+ 	 */
+ 	if (wl_xid_roaming_frame(skb)) {
++		wl_lab_event(real->name, WLQ_XID);
+ 		if (wl_xid_trace > 0) {
+ 			wl_xid_trace--;
+ 			pr_info("wl: %s: dropped synthesized XID roaming frame "
+@@ -226,12 +230,14 @@
+ 	 * panicked rather than corrupted.
+ 	 */
+ 	if (skb_cow_head(skb, 0)) {
++		wl_lab_event(real->name, WLQ_COW_FAIL);
+ 		dev_kfree_skb_any(skb);
+ 		return NETDEV_TX_OK;
+ 	}
+ 
+ 	bskb = wl_skb_wrap(skb);
+ 	if (!bskb) {
++		wl_lab_event(real->name, WLQ_WRAP_FAIL);
+ 		dev_kfree_skb_any(skb);
+ 		return NETDEV_TX_OK;
+ 	}
+@@ -257,6 +263,7 @@
+ 	 * ever fires, that is the thing to chase, and the counter says how hard.
+ 	 */
+ 	if (unlikely(ret != NETDEV_TX_OK)) {
++		wl_lab_event(real->name, WLQ_BUSY);
+ 		atomic_inc(&wl_xmit_notok);
+ 		pr_warn_once("wl: %s: blob's ndo_start_xmit returned %d, not "
+ 			     "NETDEV_TX_OK; the kernel will retry this skb and "
+@@ -682,6 +689,8 @@
+ 	if (nr != 0)
+ 		return 1;
+ 
++	if (!!prev != (op != 2))
++		wl_lab_event(found->real->name, op == 2 ? WLQ_WAKE : WLQ_STOP);
+ 	realq = netdev_get_tx_queue(found->real, 0);
+ 	if (op == 2) {
+ 		/* netif_tx_wake_queue() does the test_and_clear and the
+--- a/vendor/shared/linux_osl.c
++++ b/vendor/shared/linux_osl.c
+@@ -25,6 +25,7 @@
+ #include <linuxver.h>
+ #include <bcmdefs.h>
+ #include <osl.h>
++#include "wl_lab_dma.h"
+ #include <bcmutils.h>
+ #include <linux/delay.h>
+ #include "wl_shadow_pci.h"	/* WL-SHADOW-PATCH */
+@@ -885,12 +886,15 @@
+ 	 * read ->data at 2.6.36's offset 188, past the end of a 184-byte 6.12
+ 	 * sk_buff.
+ 	 */
+-	if (!skb)
++	if (!skb) {
++		wl_lab_event(NULL, WLQ_ALLOC_FAIL);
+ 		return NULL;
++	}
+ 	{
+ 		void *shadow = wl_skb_wrap(skb);
+ 
+ 		if (!shadow) {
++			wl_lab_event(NULL, WLQ_ALLOC_WRAP_FAIL);
+ 			dev_kfree_skb_any(skb);
+ 			atomic_dec(&osh->pktalloced);
+ 			return NULL;
+@@ -1424,7 +1428,6 @@
+ }
+ 
+ /* Direct binary callers only. Keep ordinary C ring traffic separate. */
+-#include "wl_lab_dma.h"
+ uint wl_lab_dma_map(osl_t *osh, void *va, uint size, int direction, void *p,
+ 		    hnddma_seg_map_t *map);
+ uint wl_lab_dma_map(osl_t *osh, void *va, uint size, int direction, void *p,
+--- a/vendor/shared/bcmutils.c
++++ b/vendor/shared/bcmutils.c
+@@ -33,6 +33,7 @@
+ #ifdef BCMDRIVER
+ 
+ #include <osl.h>
++#include "wl_lab_dma.h"
+ #include <bcmutils.h>
+ #include <siutils.h>
+ #include <bcmnvram.h>
+@@ -802,6 +803,7 @@
+ 	q->len++;
+ 
+ 	pq->len++;
++	wl_lab_queue(pq, pq->len, pq->max, pktq_pfull(pq, prec), WLQ_IN);
+ 
+ 	if (pq->hi_prec < prec)
+ 		pq->hi_prec = (uint8)prec;
+@@ -830,6 +832,7 @@
+ 	q->len++;
+ 
+ 	pq->len++;
++	wl_lab_queue(pq, pq->len, pq->max, pktq_pfull(pq, prec), WLQ_HEAD);
+ 
+ 	if (pq->hi_prec < prec)
+ 		pq->hi_prec = (uint8)prec;
+@@ -856,6 +859,7 @@
+ 	q->len--;
+ 
+ 	pq->len--;
++	wl_lab_queue(pq, pq->len, pq->max, 0, WLQ_OUT);
+ 
+ 	PKTSETLINK(p, NULL);
+ 
+@@ -884,6 +888,7 @@
+ 	q->len--;
+ 
+ 	pq->len--;
++	wl_lab_queue(pq, pq->len, pq->max, 0, WLQ_OUT);
+ 
+ 	PKTSETLINK(prev_p, PKTLINK(p));
+ 	PKTSETLINK(p, NULL);
+@@ -916,6 +921,7 @@
+ 	q->len--;
+ 
+ 	pq->len--;
++	wl_lab_queue(pq, pq->len, pq->max, 0, WLQ_TAIL);
+ 
+ 	return p;
+ }
+@@ -939,6 +945,7 @@
+ 			PKTFREE(osh, p, dir);
+ 			q->len--;
+ 			pq->len--;
++			wl_lab_queue(pq, pq->len, pq->max, 0, WLQ_FLUSH);
+ 			p = (head ? q->head : PKTLINK(prev));
+ 		} else {
+ 			prev = p;
+@@ -981,6 +988,7 @@
+ 
+ 	q->len--;
+ 	pq->len--;
++	wl_lab_queue(pq, pq->len, pq->max, 0, WLQ_DELETE);
+ 	PKTSETLINK(pktbuf, NULL);
+ 	return TRUE;
+ }
+@@ -1036,6 +1044,7 @@
+ 	q->len--;
+ 
+ 	pq->len--;
++	wl_lab_queue(pq, pq->len, pq->max, 0, WLQ_OUT);
+ 
+ 	if (prec_out)
+ 		*prec_out = prec;
+@@ -1076,6 +1085,7 @@
+ 	q->len--;
+ 
+ 	pq->len--;
++	wl_lab_queue(pq, pq->len, pq->max, 0, WLQ_TAIL);
+ 
+ 	if (prec_out)
+ 		*prec_out = prec;
+@@ -1214,6 +1224,7 @@
+ 		*prec_out = prec;
+ 
+ 	pq->len--;
++	wl_lab_queue(pq, pq->len, pq->max, 0, WLQ_OUT);
+ 
+ 	PKTSETLINK(p, NULL);
+ 

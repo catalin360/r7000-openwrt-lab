@@ -17,6 +17,7 @@ Experimental downstream patches for [Northstar Broadcom Revival](https://github.
 2. [TX diagnostics](02-tx-diagnostics.patch) add three read-only counters at descriptor failure exits. This change leaves ring sizes and aggregation settings untouched.
 3. [RO/4 startup](03-ro4-boot.patch) selects the country revision before bringing up the 5 GHz AP and verifies 80 MHz on channel 36.
 4. [Dual-radio startup](04-dual-radio.patch) optionally adds channel 6 at 20 MHz with its own SSID, WPA2 passphrase and BSSID.
+5. [Software queue diagnostics](05-software-queues.patch) track queue depth, allocation failures and transmit handoffs. See [measurements and station transitions](QUEUES.md).
 
 [Benchmarks and reboot investigation](LAB.md) cover the measurements, their limitations and a proposed comparison.
 

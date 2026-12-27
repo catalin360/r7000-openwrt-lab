@@ -1,0 +1,70 @@
+--- a/wl_lab_dma.h
++++ b/wl_lab_dma.h
+@@ -2,4 +2,6 @@
+ #ifndef WL_LAB_DMA_H
+ #define WL_LAB_DMA_H
+ void wl_lab_dma_record(unsigned long site, int rx, int no_map, int no_packet, int failed);
++enum wl_tx_shortage { WL_TX32_FAST, WL_TX64_RAW, WL_TX64_FAST, WL_TX_PATHS };
++void wl_lab_tx_shortage(enum wl_tx_shortage path);
+ #endif
+--- a/wl_shadow_debug.c
++++ b/wl_shadow_debug.c
+@@ -205,3 +205,22 @@
+ static const struct kernel_param_ops lab_dma_ops = { .get = lab_dma_get };
+ module_param_cb(lab_dma, &lab_dma_ops, NULL, 0400);
+ MODULE_PARM_DESC(lab_dma, "Read-only counters for direct vendor DMA calls");
++
++/* Only count the descriptor failure exits. Never log in the TX path. */
++static atomic_t lab_tx_failures[WL_TX_PATHS];
++
++void wl_lab_tx_shortage(enum wl_tx_shortage path)
++{
++	atomic_inc(&lab_tx_failures[path]);
++}
++
++static int lab_tx_get(char *buf, const struct kernel_param *kp)
++{
++	return scnprintf(buf, PAGE_SIZE, "tx32_fast=%u tx64_raw=%u tx64_fast=%u\n",
++			 atomic_read(&lab_tx_failures[WL_TX32_FAST]),
++			 atomic_read(&lab_tx_failures[WL_TX64_RAW]),
++			 atomic_read(&lab_tx_failures[WL_TX64_FAST]));
++}
++static const struct kernel_param_ops lab_tx_ops = { .get = lab_tx_get };
++module_param_cb(lab_tx, &lab_tx_ops, NULL, 0400);
++MODULE_PARM_DESC(lab_tx, "DMA descriptor failure exits since module load");
+--- a/vendor/shared/hnddma.c
++++ b/vendor/shared/hnddma.c
+@@ -33,7 +33,8 @@
+ #include <hnddma.h>
+ 
+ /* WL-SHADOW-PATCH: wl_dma_trace, the tx-ring trace budget. */
+-#include "wl_shadow.h"
++#include "wl_shadow.h"
++#include "wl_lab_dma.h"
+ 
+ /*
+  * WL-SHADOW-PATCH: budgeted trace. Instrumenting dma64_txfast() alone produced
+@@ -2390,6 +2391,7 @@
+ 	DMA_ERROR(("%s: dma_txfast: out of txds\n", di->name));
+ 	PKTFREE(di->osh, p0, TRUE);
+ 	di->hnddma.txavail = 0;
++	wl_lab_tx_shortage(WL_TX32_FAST);
+ 	di->hnddma.txnobuf++;
+ 	di->hnddma.txnodesc++;
+ 	return (-1);
+@@ -2991,6 +2993,7 @@
+ outoftxd:
+ 	DMA_ERROR(("%s: %s: out of txds !!!\n", di->name, __FUNCTION__));
+ 	di->hnddma.txavail = 0;
++	wl_lab_tx_shortage(WL_TX64_RAW);
+ 	di->hnddma.txnobuf++;
+ 	return (-1);
+ }
+@@ -3177,6 +3180,7 @@
+ 	DMA_ERROR(("%s: dma_txfast: out of txds !!!\n", di->name));
+ 	PKTFREE(di->osh, p0, TRUE);
+ 	di->hnddma.txavail = 0;
++	wl_lab_tx_shortage(WL_TX64_FAST);
+ 	di->hnddma.txnobuf++;
+ 	return (-1);
+ }

@@ -1,0 +1,1792 @@
+diff --git a/Makefile b/Makefile
+index 5ef9ef0..adee6ad 100644
+--- a/Makefile
++++ b/Makefile
+@@ -169,6 +169,7 @@ endef
+ 
+ define Package/broadcom-wl/postinst
+ #!/bin/sh
++[ -n "$${IPKG_INSTROOT}" ] || { [ "$$(cat /tmp/sysinfo/board_name 2>/dev/null)" = netgear,r7000 ] && exit 0; }
+ [ -n "$${IPKG_INSTROOT}" ] || {
+ 	if [ ! -e /lib/ld-uClibc.so.0 ]; then
+ 		loader="$$(ls /lib/ld-musl-*.so.1 2>/dev/null | head -n1)"
+diff --git a/Makefile.standalone b/Makefile.standalone
+index 56b1df5..34432b9 100644
+--- a/Makefile.standalone
++++ b/Makefile.standalone
+@@ -51,6 +51,7 @@ wl_apsta.o_shipped: vendor/wl/linux/wl_apsta.o Makefile.standalone
+ 	$(OBJCOPY) \
+ 	  --redefine-sym init_module=wl_blob_init_module \
+ 	  --redefine-sym cleanup_module=wl_blob_cleanup_module \
++	  --redefine-sym osl_dma_map=wl_lab_dma_map \
+ 	  --redefine-sym init_timer_key=wl_shim_init_timer_key \
+ 	  --redefine-sym add_timer=wl_shim_add_timer \
+ 	  --redefine-sym del_timer=wl_shim_del_timer \
+@@ -78,13 +79,11 @@ wl_apsta.o_shipped: vendor/wl/linux/wl_apsta.o Makefile.standalone
+ 	  --remove-section __param --remove-section .rel__param \
+ 	  --globalize-symbol intf_name \
+ 	  $< $@
+-	@# The blob declares license=Proprietary, so modpost refuses it the
+-	@# GPL-only skb_to_sgvec() that linux_osl.c needs (it was a plain
+-	@# EXPORT_SYMBOL in 2.6.36, which is why FreshTomato never hit this).
+-	@# The module still taints the kernel at load, which is correct and
+-	@# left alone. Drop this line to revert - the module then goes back to
+-	@# Proprietary, and back to failing to link.
+-	python3 shadow/relicense-modinfo.py $(OBJCOPY) $@ GPL
++	@# Preserve the vendor license. Fail closed if objcopy changed it.
++	@$(OBJCOPY) --dump-section .modinfo=$@.info $@ $@.check && \
++	  tr '\000' '\n' < $@.info | grep -qx 'license=Proprietary' || \
++	  { rm -f $@ $@.info $@.check; exit 1; }
++	@rm -f $@.info $@.check
+ 
+ userspace: $(USERSPACE)
+ 
+diff --git a/files/etc/init.d/broadcom-wl b/files/etc/init.d/broadcom-wl
+index b6a8657..15c6d42 100755
+--- a/files/etc/init.d/broadcom-wl
++++ b/files/etc/init.d/broadcom-wl
+@@ -19,6 +19,11 @@ WL_MODULE=/lib/modules/$(uname -r)/wl.ko
+ BCMA_DRV=/sys/bus/pci/drivers/bcma-pci-bridge
+ 
+ start() {
++	# Lab only: do not detach either PCI device until recovery is tested.
++	if [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = netgear,r7000 ]; then
++		logger -t broadcom-wl "R7000: experimental driver activation disabled"
++		return 1
++	fi
+ 	# Keep a single netifd wireless handler. Runs at START=19, before the
+ 	# network service (START=20) spawns netifd, which globs
+ 	# /lib/netifd/wireless/*.sh; two handlers there make netifd busy-spin.
+@@ -58,6 +63,7 @@ start() {
+ }
+ 
+ stop() {
++	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = netgear,r7000 ] && return 0
+ 	/usr/sbin/broadcom-wl-ctl security-stop
+ 
+ 	rmmod wl 2>/dev/null
+diff --git a/files/etc/uci-defaults/99-broadcom-wl b/files/etc/uci-defaults/99-broadcom-wl
+index ea6f990..17f7351 100755
+--- a/files/etc/uci-defaults/99-broadcom-wl
++++ b/files/etc/uci-defaults/99-broadcom-wl
+@@ -1,4 +1,5 @@
+ #!/bin/sh
++[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = netgear,r7000 ] && exit 0
+ #
+ # Seed /etc/config/wireless for the broadcom `wl` driver, once, on first boot
+ # after the package is installed.
+diff --git a/files/usr/lib/broadcom-wl/common.sh b/files/usr/lib/broadcom-wl/common.sh
+index abcb57c..5dba9cc 100755
+--- a/files/usr/lib/broadcom-wl/common.sh
++++ b/files/usr/lib/broadcom-wl/common.sh
+@@ -108,6 +108,42 @@ bcw_nvget() {
+ # file is the chip id the driver matched. Detection needs the module loaded, so
+ # a small board default covers the window before insmod runs.
+ 
++# R7000 has two identical PCI IDs. The board-specific mapping comes
++# from CFE pci/1/1/devid=0x43a1 and pci/2/1/devid=0x43a2.
++bcw_r7000() {
++	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = netgear,r7000 ]
++}
++
++bcw_r7000_band() {
++	local path
++	path="$(readlink -f "/sys/class/net/$1/device")" || return 1
++	[ "$(cat "$path/vendor")" = 0x14e4 ] || return 1
++	[ "$(cat "$path/device")" = 0x4360 ] || return 1
++	case "${path##*/}" in
++	0000:01:00.0) echo 2g ;;
++	0001:01:00.0) echo 5g ;;
++	*) return 1 ;;
++	esac
++}
++
++bcw_r7000_resolve() {
++	local iface low="" high=""
++	for iface in $(bcw_all_wl_ifaces); do
++		case "$iface" in wl0|wl1) ;; *) return 1 ;; esac
++		case "$(bcw_r7000_band "$iface")" in
++		2g) [ -z "$low" ] || return 1; low="$iface" ;;
++		5g) [ -z "$high" ] || return 1; high="$iface" ;;
++		*) return 1 ;;
++		esac
++	done
++	[ -n "$low" ] && [ -n "$high" ] || return 1
++	case "$1" in
++	2g) echo "$low" ;;
++	5g) echo "$high" ;;
++	*) return 1 ;;
++	esac
++}
++
+ bcw_pciid_to_band() {
+ 	case "$1" in
+ 	0x4331|0x4332)               echo 2g ;;   # BCM4331 2.4GHz 11n
+@@ -118,6 +154,7 @@ bcw_pciid_to_band() {
+ 
+ # Band carried by a live wlN netdev; empty if it is not a primary wl iface.
+ bcw_iface_band() {
++	if bcw_r7000; then bcw_r7000_band "$1"; return $?; fi
+ 	_d="/sys/class/net/$1/device"
+ 	[ -e "$_d/device" ] || return 0
+ 	bcw_pciid_to_band "$(cat "$_d/device" 2>/dev/null)"
+@@ -130,6 +167,7 @@ bcw_band_to_ifname() {
+ 	5g|11a|a)       _want=5g ;;
+ 	*)              echo ""; return 0 ;;
+ 	esac
++	if bcw_r7000; then bcw_r7000_resolve "$_want"; return $?; fi
+ 	# 1. A live radio whose chip id matches wins.
+ 	for _if in $(bcw_all_wl_ifaces); do
+ 		[ "$(bcw_iface_band "$_if")" = "$_want" ] && { echo "$_if"; return 0; }
+@@ -318,6 +356,13 @@ bcw_radio_apply() {
+ 	[ -r "$_spec" ] || return 1
+ 	# shellcheck disable=SC1090
+ 	. "$_spec"
++	if bcw_r7000; then
++		local expected
++		expected="$(bcw_band_to_ifname "$BAND")" || return 1
++		[ -n "$expected" ] || return 1
++		[ -z "$UNIT" ] || [ "wl$UNIT" = "$expected" ] || return 1
++		UNIT="${expected#wl}"
++	fi
+ 	bcw_security_invalidate
+ 
+ 	# UNIT is authoritative when the caller supplied it (the netifd handler
+diff --git a/shadow/bcm-override/linux_osl.h b/shadow/bcm-override/linux_osl.h
+index 658eed5..c174539 100644
+--- a/shadow/bcm-override/linux_osl.h
++++ b/shadow/bcm-override/linux_osl.h
+@@ -264,12 +264,4 @@ do { \
+ #define CHAIN_NODE(skb) \
+ 	((struct chain_node *)((u8 *)(skb) + WL236_SK_BUFF_PKTC_CB))
+ 
+-/*
+- * skb_to_sgvec() is handed a shadow, so it needs unwrapping regardless of
+- * anything else - a wrapper was always required here. Given a wrapper, calling
+- * the kernel's own implementation beats reimplementing it.
+- */
+-#undef  skb_to_sgvec
+-#define skb_to_sgvec(skb, sg, off, len)	wl_shim_skb_to_sgvec((skb), (sg), (off), (len))
+-
+ #endif /* WL_BCM_PKT_OVERRIDE_H */
+diff --git a/tests/check_arm_abi.py b/tests/check_arm_abi.py
+new file mode 100644
+index 0000000..c6bbd84
+--- /dev/null
++++ b/tests/check_arm_abi.py
+@@ -0,0 +1,53 @@
++#!/usr/bin/env python3
++"""Read-only checks on a built Northstar tree. Does not load the module."""
++from pathlib import Path
++import os
++import re
++import subprocess
++
++
++def run(*args):
++    return subprocess.check_output(args, text=True, env={**os.environ, "LC_ALL": "C"})
++
++
++def require(ok, label):
++    if not ok:
++        raise SystemExit("FAIL: " + label)
++
++
++def attributes(obj):
++    hdr = run("readelf", "-h", obj)
++    require("ELF32" in hdr and "little endian" in hdr and "ARM" in hdr, obj)
++    return dict(re.findall(r"^\s*(Tag_\w+): (.*)$", run("readelf", "-A", obj), re.M))
++
++
++blob = attributes("wl_apsta.o")
++host = attributes("wl_shadow_pci.o")
++for key in ["Tag_CPU_arch", "Tag_ABI_enum_size", "Tag_ABI_align_needed",
++            "Tag_ABI_align_preserved", "Tag_ABI_VFP_args"]:
++    require(blob.get(key) == host.get(key), key)
++require(blob.get("Tag_CPU_arch") == "v7", "CPU")
++sizes = dict(re.findall(r"^#define WL236_(\w+)_SIZEOF\s+(\d+)$",
++                        Path("shadow/offsets-2.6.36.h").read_text(), re.M))
++symbols = run("readelf", "-sW", "wl_apsta.o")
++for name, key, count in [("wl_netdev_ops", "NET_DEVICE_OPS", 1),
++                         ("wl_pci_driver", "PCI_DRIVER", 1),
++                         ("__mod_pci_device_table", "PCI_DEVICE_ID", 2)]:
++    rows = [line.split() for line in symbols.splitlines() if line.endswith(" " + name)]
++    require(len(rows) == 1 and int(rows[0][2]) == count * int(sizes[key]), name)
++    print(name, rows[0][2])
++imports = set(run("nm", "-u", "wl.ko").split())
++require({"dma_map_page_attrs", "dma_unmap_page_attrs", "dma_alloc_attrs",
++         "dma_free_attrs", "dma_set_mask", "dma_set_coherent_mask"} <= imports, "DMA imports")
++require("skb_to_sgvec" not in imports, "unexpected sgvec import")
++relocations = run("readelf", "-rW", "wl_apsta.o")
++sites = {int(off, 16) for off in re.findall(
++    r"^([0-9a-f]+)\s+\w+\s+R_ARM_CALL\s+\w+\s+wl_lab_dma_map$", relocations, re.M)}
++expected = {0x1c29e8, 0x1c3694, 0x1c3abc, 0x1c3ca0, 0x1c4200, 0x1c4468,
++            0x1de8, 0x51ac, 0x89ac, 0x9214, 0xae54, 0x181d0}
++require(sites == expected and " osl_dma_map" not in relocations, "DMA call sites")
++require("__param_lab_dma" in run("nm", "wl.ko"), "root-only counter parameter")
++print("Instrumented binary DMA sites:", len(sites))
++print("Unresolved wchar_t mismatch (blob, shim):",
++      blob.get("Tag_ABI_PCS_wchar_t"), host.get("Tag_ABI_PCS_wchar_t"))
++print("Static checks only. Runtime compatibility is unverified.")
+diff --git a/tests/check_build_log.py b/tests/check_build_log.py
+new file mode 100644
+index 0000000..94cb8ea
+--- /dev/null
++++ b/tests/check_build_log.py
+@@ -0,0 +1,51 @@
++#!/usr/bin/env python3
++"""Audit a full R7000 Kbuild log. Run only after make succeeds."""
++import re
++import sys
++from collections import Counter
++from pathlib import Path
++
++if len(sys.argv) != 2:
++    sys.exit("Usage: python3 tests/check_build_log.py <module-build.log>")
++lines = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()
++known = re.compile(
++    r"ld: warning: (.+\.o) uses 2-byte wchar_t yet the output is to use "
++    r"4-byte wchar_t; use of wchar_t values across objects may fail$"
++)
++diagnostics = Counter()
++unexpected = []
++objects = set()
++linked = False
++for line in lines:
++    if re.search(r"LD\s+\[M\]\s+.*[/ ]wl\.ko$", line):
++        linked = True
++    compiled = re.search(r"CC\s+\[M\]\s+(.+\.o)$", line)
++    if compiled:
++        objects.add(compiled.group(1))
++    if not re.search(r"\b(?:warning|error|fatal error):", line, re.I):
++        continue
++    if known.search(line):
++        diagnostics["wchar_t ABI mismatch (unresolved)"] += 1
++    else:
++        unexpected.append(line)
++        diagnostics[line.rsplit("[-W", 1)[-1].rstrip("]") if "[-W" in line else "other"] += 1
++
++print(f"{len(objects)} compiled objects, {sum(diagnostics.values())} diagnostics")
++for name, count in diagnostics.most_common():
++    print(f"{count:3} {name}")
++# This driver has 10 shadow/shim and 10 vendor objects, plus module metadata.
++required = {
++    "wl_shim_removed", "wl_shadow_timer", "wl_shadow_skb", "wl_shadow_netdev",
++    "wl_shadow_nvram", "wl_shadow_ctfstubs", "wl_shadow_pci", "wl_shadow_l2c",
++    "wl_shadow_debug", "wl_shadow_tasklet", "aiutils", "bcmotp", "bcmsrom",
++    "bcmutils", "hnddma", "hndpmu", "linux_osl", "nicpci", "sbutils", "siutils",
++    "wl.mod", ".module-common",
++}
++missing = required - {obj.rsplit("/", 1)[-1][:-2] for obj in objects}
++if missing:
++    print("Missing objects:", ", ".join(sorted(missing)))
++if not linked or missing:
++    sys.exit("Incomplete log: expected a full module build and wl.ko link")
++if unexpected:
++    sys.exit("Unexpected compiler or linker diagnostics. Inspect the log.")
++print("No unexpected diagnostics. Runtime ABI compatibility is untested.")
+diff --git a/tests/check_nvram.py b/tests/check_nvram.py
+new file mode 100644
+index 0000000..84e6386
+--- /dev/null
++++ b/tests/check_nvram.py
+@@ -0,0 +1,48 @@
++"""Read-only lab check for an R7000 mtd1 dump. Never print NVRAM values."""
++import struct
++import sys
++from pathlib import Path
++
++
++def check(data):
++    if len(data) < 20 or data[:4] != b"FLSH":
++        raise ValueError("invalid CFE header")
++    size = struct.unpack_from("<I", data, 4)[0]
++    if not 22 <= size <= len(data):
++        raise ValueError("invalid NVRAM length")
++    entries, end, _ = data[20:size].partition(b"\0\0")
++    if not end:
++        raise ValueError("unterminated NVRAM")
++    fields = {}
++    for entry in entries.split(b"\0"):
++        key, sep, val = entry.partition(b"=")
++        if sep:
++            fields.setdefault(key, []).append(val)
++
++    def verify(key, expected=None):
++        values = fields.get(key.encode(), [])
++        if len(values) != 1 or not values[0]:
++            raise ValueError("missing or duplicate " + key)
++        if expected is not None and values[0].lower() != expected.lower():
++            raise ValueError("unexpected " + key)
++        if expected is None and not 0 < int(values[0], 0) < 65535:
++            raise ValueError("check calibration " + key)
++
++    verify("board_id", b"U12H270T00_NETGEAR")
++    for bus, devid in [(1, b"0x43a1"), (2, b"0x43a2")]:
++        prefix = f"pci/{bus}/1/"
++        verify(prefix + "devid", devid)
++        verify(prefix + "sromrev", b"11")
++    verify("pci/1/1/rpcal2g")
++    for i in range(4):
++        verify(f"pci/2/1/rpcal5gb{i}")
++
++
++if __name__ == "__main__":
++    if len(sys.argv) != 2:
++        sys.exit("Usage: python tests/check_nvram.py PATH_TO_MTD1")
++    try:
++        check(Path(sys.argv[1]).read_bytes())
++    except (ValueError, OSError):
++        sys.exit("FAIL: incompatible dump or unexpected calibration fields")
++    print("PASS: R7000 board, band IDs, SROM revision and five rpcal fields")
+diff --git a/tests/check_r7000_image.py b/tests/check_r7000_image.py
+new file mode 100644
+index 0000000..ad10f84
+--- /dev/null
++++ b/tests/check_r7000_image.py
+@@ -0,0 +1,40 @@
++"""Check R7000 CHK/TRX and reconstruct rootfs from its UBI logical blocks."""
++import hashlib
++import pathlib
++import struct
++import sys
++import zlib
++
++def check(ok, msg):
++    if not ok:
++        raise SystemExit("FAIL: " + msg)
++
++data = pathlib.Path(sys.argv[1]).read_bytes()
++magic, offset = struct.unpack_from(">II", data)
++check(magic == 0x2a23245e and offset == 58, "CHK header")
++check(data[40:offset] == b"U12H270T00_NETGEAR", "board")
++trx = data[offset:]
++check(len(trx) == struct.unpack_from(">I", data, 24)[0] <= 0x2000000, "CHK length")
++sig, size, crc, version, kernel, ubi, _ = struct.unpack_from("<4s6I", trx)
++check(sig == b"HDR0" and size == len(trx) and kernel == 28 and ubi == 4194304, "TRX layout")
++check(crc == (zlib.crc32(trx[12:]) ^ 0xffffffff), "TRX CRC")
++blocks = {}
++for i in range(ubi, len(trx), 131072):
++    block = trx[i:i+131072]
++    if block[:4] != b"UBI#":
++        continue
++    vid, start = struct.unpack_from(">II", block, 16)
++    if block[vid:vid+4] != b"UBI!":
++        continue
++    volume, logical = struct.unpack_from(">II", block, vid+8)
++    if volume == 0:
++        check(logical not in blocks, "duplicate rootfs block")
++        blocks[logical] = block[start:]
++check(blocks and set(blocks) == set(range(len(blocks))), "UBI sequence")
++root = b"".join(blocks[i] for i in range(len(blocks)))
++check(root[:4] == b"hsqs", "SquashFS")
++length = struct.unpack_from("<Q", root, 40)[0]
++check(96 < length <= len(root), "SquashFS length")
++print(hashlib.sha256(data).hexdigest(), len(data), "bytes", len(blocks), "UBI blocks")
++if len(sys.argv) > 2:
++    pathlib.Path(sys.argv[2]).write_bytes(root)
+diff --git a/tests/dma_segments.c b/tests/dma_segments.c
+new file mode 100644
+index 0000000..6e70129
+--- /dev/null
++++ b/tests/dma_segments.c
+@@ -0,0 +1,93 @@
++/* Host-only test. No kernel module loaded and no device access. */
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++typedef unsigned int uint;
++typedef uint32_t dma_addr_t;
++typedef struct { int pdev; } osl_t;
++typedef struct { uint addr, length; } hnddma_seg_t;
++#define MAX_DMA_SEGS 8
++typedef struct {
++	void *oshdmah;
++	uint origsize, nsegs;
++	hnddma_seg_t segs[MAX_DMA_SEGS];
++} hnddma_seg_map_t;
++struct sk_buff { void *buf; uint len; struct sk_buff *next; };
++#define PKTDATA(o,s) ((s)->buf)
++#define PKTLEN(o,s) ((s)->len)
++#define PKTNEXT(o,s) ((s)->next)
++#define DMA_TX 1
++#define DMA_RX 2
++#define PCI_DMA_TODEVICE 3
++#define PCI_DMA_FROMDEVICE 4
++#define DMA_MAPPING_ERROR UINT32_MAX
++#define WL_PDEV_DEV(p) (p)
++#define dma_mapping_error(p,a) ((a) == DMA_MAPPING_ERROR)
++static uint calls, active, fail_at, expected;
++static uint lengths[MAX_DMA_SEGS];
++static dma_addr_t pci_map_single(int dev, void *data, uint size, int dir)
++{
++	assert(dev == 77 && data && size && (uint)dir == expected);
++	if (++calls == fail_at)
++		return DMA_MAPPING_ERROR;
++	assert(active < MAX_DMA_SEGS);
++	lengths[active++] = size;
++	/* Address zero is valid. Other addresses are synthetic IOVAs. */
++	return (active - 1) * 4096;
++}
++static void pci_unmap_single(int dev, uint addr, uint size, int dir)
++{
++	assert(active && dev == 77 && (uint)dir == expected);
++	assert(addr == (active - 1) * 4096 && size == lengths[active - 1]);
++	active--;
++}
++#include "../vendor/shared/wl_dma_segments.h"
++
++static uint released;
++static void osl_dma_unmap(osl_t *osh, uint addr, uint size, int dir)
++{
++	assert(osh->pdev == 77 && dir == DMA_TX && active);
++	assert(addr == released * 4096 && size == lengths[released]);
++	released++;
++	active--;
++}
++#include "../vendor/shared/wl_dma_release.h"
++
++int main(void)
++{
++	osl_t osh = {77};
++	struct sk_buff p[9];
++	hnddma_seg_map_t m;
++	unsigned char data[9][128];
++	for (uint i = 0; i < 9; i++)
++		p[i] = (struct sk_buff){data[i], 32+i, i < 8 ? &p[i+1] : NULL};
++	expected = PCI_DMA_TODEVICE;
++	for (uint f = 1; f <= 9; f++) {
++		calls = 0;
++		fail_at = f;
++		assert(wl_dma_map_buffers(&osh,data[0],32,DMA_TX,p,&m) == DMA_MAPPING_ERROR);
++		assert(!active && !m.nsegs && !m.origsize && calls == (f < 9 ? f : 8));
++	}
++	fail_at = calls = 0;
++	p[7].next = NULL;
++	assert(wl_dma_map_buffers(&osh,data[0],32,DMA_TX,p,&m) == 0);
++	assert(active == 8 && m.nsegs == 8 && m.origsize == 284);
++	m.nsegs += 3; /* hardware split three segments */
++	wl_tx_unmap(&osh, &m);
++	wl_tx_unmap(&osh, &m);
++	assert(released == 8 && !active && !m.nsegs);
++	p[1].len = 0;
++	assert(wl_dma_map_buffers(&osh,data[0],32,DMA_TX,p,&m) == DMA_MAPPING_ERROR);
++	assert(!active && !m.nsegs);
++	assert(!wl_dma_map_buffers(&osh,data[0],90,DMA_TX,NULL,&m));
++	assert(m.nsegs == 1 && m.origsize == 90);
++	pci_unmap_single(77,m.segs[0].addr,90,expected);
++	expected = PCI_DMA_FROMDEVICE;
++	assert(!wl_dma_map_buffers(&osh,data[0],96,DMA_RX,p,&m));
++	assert(m.nsegs == 1 && m.segs[0].length == 96);
++	pci_unmap_single(77,m.segs[0].addr,96,expected);
++	assert(!active);
++	puts("PASS: rollback, limits, zero DMA address, chained TX, raw TX and RX length");
++}
+diff --git a/tests/r7000.sh b/tests/r7000.sh
+new file mode 100644
+index 0000000..3c156cb
+--- /dev/null
++++ b/tests/r7000.sh
+@@ -0,0 +1,59 @@
++#!/bin/sh
++# Run from repository root. Only simulated sysfs and board files are used.
++set -e
++tmp=$(mktemp -d)
++trap 'rm -rf "$tmp"' EXIT
++
++sed -e 's|0000:01:00.0|0000_01_00.0|g' -e 's|0001:01:00.0|0001_01_00.0|g' -e 's|/sys/class/net|./net|g' -e 's|/tmp/sysinfo/board_name|./board|g' files/usr/lib/broadcom-wl/common.sh > "$tmp/common"
++sed 's|/tmp/sysinfo/board_name|./board|g' files/etc/init.d/broadcom-wl > "$tmp/init"
++cd "$tmp"
++BCW_NO_MAIN=1
++. ./common
++. ./init
++logger() { :; }
++echo netgear,r7000 > board
++mkdir -p net/wl0 net/wl1 net/wl0.1
++for d in 0000:01:00.0 0001:01:00.0 0002:01:00.0; do
++	d=$(echo "$d" | tr : _)
++	mkdir "$d"
++	echo 0x14e4 > "$d/vendor"
++	echo 0x4360 > "$d/device"
++done
++pair() {
++	echo "$1" > net/wl0/device
++	echo "$2" > net/wl1/device
++}
++# Avoid Windows symlink privileges, emulate the kernel's device link.
++readlink() { printf '%s/%s\n' "$PWD" "$(tr : _ < "$2")"; }
++reject() {
++	for b in 2g 5g; do
++		if result=$(bcw_band_to_ifname "$b"); then exit 1; fi
++		test -z "$result"
++	done
++}
++pair 0000:01:00.0 0001:01:00.0
++test "$(bcw_main ifname 2g)" = wl0
++test "$(bcw_main ifname 5g)" = wl1
++pair 0001:01:00.0 0000:01:00.0
++test "$(bcw_main ifname 2g)" = wl1
++test "$(bcw_main ifname 5g)" = wl0
++echo 'BAND=2g UNIT=0' > spec
++bcw_security_invalidate() { exit 1; }
++if bcw_radio_apply ./spec; then exit 1; fi
++echo 0xffff > 0000_01_00.0/vendor
++reject
++echo 0x14e4 > 0000_01_00.0/vendor
++pair 0000:01:00.0 0000:01:00.0
++reject
++pair 0000:01:00.0 0002:01:00.0
++reject
++mv net/wl1 ./removed
++reject
++mv net/wl0 ./removed0
++reject
++if start; then exit 1; fi
++stop
++echo buffalo,wzr-1750dhp > board
++test "$(bcw_main ifname 2g)" = wl1
++test "$(bcw_main ifname 5g)" = wl0
++echo "PASS: R7000 mapping, rejection, startup guards and Buffalo fallback"
+diff --git a/vendor/include/hnddma.h b/vendor/include/hnddma.h
+index f7600bc..dbf5f32 100644
+--- a/vendor/include/hnddma.h
++++ b/vendor/include/hnddma.h
+@@ -66,7 +66,7 @@ typedef void* (*di_getpos_t)(hnddma_t *di, bool direction);
+ typedef void (*di_fifoloopbackenable_t)(hnddma_t *dmah);
+ typedef bool  (*di_txstopped_t)(hnddma_t *dmah);
+ typedef bool  (*di_rxstopped_t)(hnddma_t *dmah);
+-typedef bool  (*di_rxenable_t)(hnddma_t *dmah);
++typedef void  (*di_rxenable_t)(hnddma_t *dmah);
+ typedef bool  (*di_rxenabled_t)(hnddma_t *dmah);
+ typedef void* (*di_rx_t)(hnddma_t *dmah);
+ typedef bool (*di_rxfill_t)(hnddma_t *dmah);
+@@ -76,7 +76,7 @@ typedef	uintptr	(*di_getvar_t)(hnddma_t *dmah, const char *name);
+ typedef void* (*di_getnexttxp_t)(hnddma_t *dmah, txd_range_t range);
+ typedef void* (*di_getnextrxp_t)(hnddma_t *dmah, bool forceall);
+ typedef void* (*di_peeknexttxp_t)(hnddma_t *dmah);
+-typedef void* (*di_peekntxp_t)(hnddma_t *dmah, int *len, void *txps[], txd_range_t range);
++typedef int   (*di_peekntxp_t)(hnddma_t *dmah, int *len, void *txps[], txd_range_t range);
+ typedef void* (*di_peeknextrxp_t)(hnddma_t *dmah);
+ typedef void (*di_rxparam_get_t)(hnddma_t *dmah, uint16 *rxoffset, uint16 *rxbufsize);
+ typedef void (*di_txblock_t)(hnddma_t *dmah);
+diff --git a/vendor/shared/bcmotp.c b/vendor/shared/bcmotp.c
+index 420558e..41df9f2 100644
+--- a/vendor/shared/bcmotp.c
++++ b/vendor/shared/bcmotp.c
+@@ -65,7 +65,7 @@ uint32 otp_msg_level = OTP_ERR_VAL;
+ #define OTP_MSG(args)	do {if (otp_msg_level & OTP_MSG_VAL) printf args;} while (0)
+ #define OTP_DBG(args)	do {if (otp_msg_level & OTP_DBG_VAL) printf args;} while (0)
+ #else
+-#define OTP_MSG(args)
++#define OTP_MSG(args) do { } while (0)
+ #define OTP_DBG(args)
+ #endif
+ 
+diff --git a/vendor/shared/bcmsrom.c b/vendor/shared/bcmsrom.c
+index 46a8918..94abd9e 100644
+--- a/vendor/shared/bcmsrom.c
++++ b/vendor/shared/bcmsrom.c
+@@ -2661,6 +2661,7 @@ BCMATTACHFN(srom_parsecis)(osl_t *osh, uint8 *pcis[], uint ciscnt, char **vars,
+ 					break;
+ 				}
+ 
++				fallthrough;
+ 			case CISTPL_MANFID:
+ 				varbuf_append(&b, vstr_manfid, (cis[i + 1] << 8) + cis[i]);
+ 				varbuf_append(&b, vstr_prodid, (cis[i + 3] << 8) + cis[i + 2]);
+@@ -3254,6 +3255,7 @@ BCMATTACHFN(srom_parsecis)(osl_t *osh, uint8 *pcis[], uint ciscnt, char **vars,
+ 						ASSERT(sromrev >= 2);
+ 						varbuf_append(&b, vstr_opo, cis[i + 9]);
+ 						/* FALLTHROUGH */
++						fallthrough;
+ 					case 9:
+ 						varbuf_append(&b, vstr_pa0maxpwr, cis[i + 8]);
+ 						/* FALLTHROUGH */
+@@ -3281,9 +3283,11 @@ BCMATTACHFN(srom_parsecis)(osl_t *osh, uint8 *pcis[], uint ciscnt, char **vars,
+ 						varbuf_append(&b, vstr_pa1lomaxpwr, cis[i + 21]);
+ 						varbuf_append(&b, vstr_pa1maxpwr, cis[i + 20]);
+ 						/* FALLTHROUGH */
++						fallthrough;
+ 					case 20:
+ 						varbuf_append(&b, vstr_pa1itssit, cis[i + 19]);
+ 						/* FALLTHROUGH */
++						fallthrough;
+ 					case 19:
+ 						for (j = 0; j < 3; j++) {
+ 							varbuf_append(&b, vstr_pa1b[j],
+diff --git a/vendor/shared/hnddma.c b/vendor/shared/hnddma.c
+index 5f1a4e9..e37dea7 100644
+--- a/vendor/shared/hnddma.c
++++ b/vendor/shared/hnddma.c
+@@ -203,6 +203,12 @@ typedef struct dma_info {
+ #define	DMA64_MODE(di)		1
+ #endif /* !BCMDMA32 */
+ 
++#if !defined(BCMDMASGLISTOSL) || !defined(BCM47XX_CA9) || defined(BCM_SECURE_DMA)
++#error "Northstar DMA requires ARMv7 CA9 segment tracking without secure DMA"
++#endif
++
++#include "wl_dma_release.h"
++
+ /* DMA Scatter-gather list is supported. Note this is limited to TX direction only */
+ #ifdef BCMDMASGLISTOSL
+ #define DMASGLIST_ENAB TRUE
+@@ -341,6 +347,21 @@ static void dma64_dumprx(dma_info_t *di, struct bcmstrbuf *b, bool dumpring);
+ #endif 
+ 
+ 
++/* Match the concrete routines: peek returns BCME status, enable is
++ * a command. The separate rxenabled callback queries hardware state.
++ * Keep the public handle as the first member and preserve table slots. */
++static int
++dma_peekntxp_cb(hnddma_t *handle, int *len, void *txps[], txd_range_t range)
++{
++	return _dma_peekntxp((dma_info_t *)handle, len, txps, range);
++}
++
++static void
++dma_rxenable_cb(hnddma_t *handle)
++{
++	_dma_rxenable((dma_info_t *)handle);
++}
++
+ const di_fcn_t dma64proc = {
+ 	(di_detach_t)_dma_detach,
+ 	(di_txinit_t)dma64_txinit,
+@@ -359,7 +380,7 @@ const di_fcn_t dma64proc = {
+ 	(di_txreclaim_t)dma64_txreclaim,
+ 	(di_getnexttxp_t)dma64_getnexttxp,
+ 	(di_peeknexttxp_t)_dma_peeknexttxp,
+-	(di_peekntxp_t)_dma_peekntxp,
++	dma_peekntxp_cb,
+ 	(di_txblock_t)_dma_txblock,
+ 	(di_txunblock_t)_dma_txunblock,
+ 	(di_txactive_t)_dma_txactive,
+@@ -369,7 +390,7 @@ const di_fcn_t dma64proc = {
+ 	(di_rxreset_t)dma64_rxreset,
+ 	(di_rxidle_t)dma64_rxidle,
+ 	(di_rxstopped_t)dma64_rxstopped,
+-	(di_rxenable_t)_dma_rxenable,
++	dma_rxenable_cb,
+ 	(di_rxenabled_t)dma64_rxenabled,
+ 	(di_rx_t)_dma_rx,
+ 	(di_rxfill_t)_dma_rxfill,
+@@ -423,7 +444,7 @@ static const di_fcn_t dma32proc = {
+ 	(di_txreclaim_t)dma32_txreclaim,
+ 	(di_getnexttxp_t)dma32_getnexttxp,
+ 	(di_peeknexttxp_t)_dma_peeknexttxp,
+-	(di_peekntxp_t)_dma_peekntxp,
++	dma_peekntxp_cb,
+ 	(di_txblock_t)_dma_txblock,
+ 	(di_txunblock_t)_dma_txunblock,
+ 	(di_txactive_t)_dma_txactive,
+@@ -433,7 +454,7 @@ static const di_fcn_t dma32proc = {
+ 	(di_rxreset_t)dma32_rxreset,
+ 	(di_rxidle_t)dma32_rxidle,
+ 	(di_rxstopped_t)dma32_rxstopped,
+-	(di_rxenable_t)_dma_rxenable,
++	dma_rxenable_cb,
+ 	(di_rxenabled_t)dma32_rxenabled,
+ 	(di_rx_t)_dma_rx,
+ 	(di_rxfill_t)_dma_rxfill,
+@@ -478,9 +499,12 @@ dma_attach(osl_t *osh, const char *name, si_t *sih,
+ 	dma_info_t *di;
+ 	uint size;
+ 	uint32 mask;
++	const char *stage = "dma-mode";
+ 
+ 	/* allocate private info structure */
+ 	if ((di = MALLOC(osh, sizeof (dma_info_t))) == NULL) {
++		printk(KERN_ERR "wl: DMA attach %s failed stage=private bytes=%zu\n",
++		       name, sizeof(dma_info_t));
+ #ifdef BCMDBG
+ 		DMA_ERROR(("%s: out of memory, malloced %d bytes\n", __FUNCTION__, MALLOCED(osh)));
+ #endif
+@@ -721,6 +745,7 @@ dma_attach(osl_t *osh, const char *name, si_t *sih,
+ 	/* allocate tx packet pointer vector */
+ 	if (ntxd) {
+ 		size = ntxd * sizeof(void *);
++		stage = "tx-packets";
+ 		if ((di->txp = MALLOC(osh, size)) == NULL) {
+ 			DMA_ERROR(("%s: %s: out of tx memory, malloced %d bytes\n",
+ 			           di->name, __FUNCTION__, MALLOCED(osh)));
+@@ -732,6 +757,7 @@ dma_attach(osl_t *osh, const char *name, si_t *sih,
+ 	/* allocate rx packet pointer vector */
+ 	if (nrxd) {
+ 		size = nrxd * sizeof(void *);
++		stage = "rx-packets";
+ 		if ((di->rxp = MALLOC(osh, size)) == NULL) {
+ 			DMA_ERROR(("%s: %s: out of rx memory, malloced %d bytes\n",
+ 			           di->name, __FUNCTION__, MALLOCED(osh)));
+@@ -742,22 +768,26 @@ dma_attach(osl_t *osh, const char *name, si_t *sih,
+ 
+ 	/* allocate transmit descriptor ring, only need ntxd descriptors but it must be aligned */
+ 	if (ntxd) {
++		stage = "tx-ring";
+ 		if (!_dma_alloc(di, DMA_TX))
+ 			goto fail;
+ 	}
+ 
+ 	/* allocate receive descriptor ring, only need nrxd descriptors but it must be aligned */
+ 	if (nrxd) {
++		stage = "rx-ring";
+ 		if (!_dma_alloc(di, DMA_RX))
+ 			goto fail;
+ 	}
+ 
+ 	if ((di->ddoffsetlow != 0) && !di->addrext) {
++		stage = "tx-address";
+ 		if (PHYSADDRLO(di->txdpa) > SI_PCI_DMA_SZ) {
+ 			DMA_ERROR(("%s: %s: txdpa 0x%x: addrext not supported\n",
+ 			           di->name, __FUNCTION__, (uint32)PHYSADDRLO(di->txdpa)));
+ 			goto fail;
+ 		}
++		stage = "rx-address";
+ 		if (PHYSADDRLO(di->rxdpa) > SI_PCI_DMA_SZ) {
+ 			DMA_ERROR(("%s: %s: rxdpa 0x%x: addrext not supported\n",
+ 			           di->name, __FUNCTION__, (uint32)PHYSADDRLO(di->rxdpa)));
+@@ -773,6 +803,7 @@ dma_attach(osl_t *osh, const char *name, si_t *sih,
+ 	if (DMASGLIST_ENAB) {
+ 		if (ntxd) {
+ 			size = ntxd * sizeof(hnddma_seg_map_t);
++			stage = "tx-maps";
+ 			if ((di->txp_dmah = (hnddma_seg_map_t *)MALLOC(osh, size)) == NULL)
+ 				goto fail;
+ 			bzero(di->txp_dmah, size);
+@@ -780,6 +811,7 @@ dma_attach(osl_t *osh, const char *name, si_t *sih,
+ 
+ 		if (nrxd) {
+ 			size = nrxd * sizeof(hnddma_seg_map_t);
++			stage = "rx-maps";
+ 			if ((di->rxp_dmah = (hnddma_seg_map_t *)MALLOC(osh, size)) == NULL)
+ 				goto fail;
+ 			bzero(di->rxp_dmah, size);
+@@ -803,6 +835,8 @@ dma_attach(osl_t *osh, const char *name, si_t *sih,
+ 	return ((hnddma_t *)di);
+ 
+ fail:
++	printk(KERN_ERR "wl: DMA attach %s failed stage=%s ntxd=%u nrxd=%u dma64=%u\n",
++	       name, stage, ntxd, nrxd, (unsigned int)di->dma64);
+ 	_dma_detach(di);
+ 	return (NULL);
+ }
+@@ -886,7 +920,7 @@ dma64_dd_upd(dma_info_t *di, dma64dd_t *ddring, dmaaddr_t pa, uint outidx, uint3
+ 
+ #if defined(BCM47XX_CA9) && !defined(__NetBSD__)
+ #ifndef BCM_SECURE_DMA
+-	DMA_MAP(di->osh, (void *)(((uint)(&ddring[outidx])) & ~0x1f), 32, DMA_TX, NULL, NULL);
++	dma_wmb(); /* Ring allocated with dma_alloc_coherent(). */
+ #else
+ 	SECURE_DMA_DD_MAP(di->osh, (void *)(((uint)(&ddring[outidx])) & ~0x1f),
+ 		32, DMA_TX, NULL, NULL);
+@@ -1268,7 +1302,8 @@ next_frame:
+ 		len = ltoh16(*(uint16 *)PKTDATA(di->osh, head));
+ 		if (len != 0)
+ 			break;
+-		DMA_MAP(di->osh, PKTDATA(di->osh, head), sizeof(uint16), DMA_RX, NULL, NULL);
++		/* RX ownership already returned by unmap. Do not remap CPU data. */
++		dma_rmb();
+ 		OSL_DELAY(1);
+ 	}
+ 
+@@ -1420,33 +1455,18 @@ _dma_rxfill(dma_info_t *di)
+ 		if (extra_offset + extra_pad)
+ 			PKTPULL(di->osh, p, extra_offset + extra_pad);
+ 
+-#ifdef CTFMAP
+-		/* mark as ctf buffer for fast mapping */
+-		if (CTF_ENAB(kcih)) {
+-			ASSERT((((uint32)PKTDATA(di->osh, p)) & 31) == 0);
+-			PKTSETCTF(di->osh, p);
+-		}
+-#endif /* CTFMAP */
+-
+-		/* Do a cached write instead of uncached write since DMA_MAP
+-		 * will flush the cache.
+-		*/
++		/* RX uses one full-size mapping. No partial CTF cache mappings. */
+ 		*(uint32 *)(PKTDATA(di->osh, p)) = 0;
+-#if defined(linux) && (defined(BCM47XX_CA9) || defined(__mips__))
+-		DMA_MAP(di->osh, PKTDATA(di->osh, p), sizeof(uint16), DMA_TX, NULL, NULL);
+-#endif
+-
+-		if (DMASGLIST_ENAB)
+-			bzero(&di->rxp_dmah[rxout], sizeof(hnddma_seg_map_t));
+-#ifdef BCM_SECURE_DMA
+-		pa = SECURE_DMA_MAP(di->osh, PKTDATA(di->osh, p), di->rxbufsize, DMA_RX,
+-			NULL, NULL, &di->sec_cma_info_rx, 0);
+-#else
+-		pa = DMA_MAP(di->osh, PKTDATA(di->osh, p),
+-		              di->rxbufsize, DMA_RX, p,
+-		              &di->rxp_dmah[rxout]);
+-#endif
+-		ASSERT(ISALIGNED(PHYSADDRLO(pa), 4));
++		pa = osl_dma_map(di->osh, PKTDATA(di->osh, p), di->rxbufsize,
++		                 DMA_RX, NULL, &di->rxp_dmah[rxout]);
++		if (pa == DMA_MAPPING_ERROR || !ISALIGNED(PHYSADDRLO(pa), 4)) {
++			if (pa != DMA_MAPPING_ERROR)
++				osl_dma_unmap(di->osh, pa, di->rxbufsize, DMA_RX);
++			PKTFREE(di->osh, p, FALSE);
++			di->hnddma.rxnobuf++;
++			ring_empty = rxout == di->rxin;
++			break;
++		}
+ 
+ 		/* save the free packet pointer */
+ 		ASSERT(di->rxp[rxout] == NULL);
+@@ -1473,6 +1493,7 @@ _dma_rxfill(dma_info_t *di)
+ 	di->rxout = rxout;
+ 
+ 	/* update the chip lastdscr pointer */
++	dma_wmb();
+ 	if (DMA64_ENAB(di) && DMA64_MODE(di)) {
+ 		W_REG(di->osh, &di->d64rxregs->ptr, di->rcvptrbase + I2B(rxout, dma64dd_t));
+ 	} else if (DMA32_ENAB(di)) {
+@@ -1830,7 +1851,7 @@ dma_ringalloc(osl_t *osh, uint32 boundary, uint size, uint16 *alignbits, uint* a
+ 	    (desc_strtaddr & boundary)) {
+ 		*alignbits = dma_align_sizetobits(size);
+ 		DMA_FREE_CONSISTENT(osh, va,
+-		                    size, *descpa, *dmah);
++		                    *alloced, *descpa, *dmah);
+ 		va = DMA_ALLOC_CONSISTENT(osh, size, *alignbits, alloced, descpa, dmah);
+ 	}
+ 	return va;
+@@ -2262,6 +2283,9 @@ dma32_txfast(dma_info_t *di, void *p0, bool commit)
+ 	DMA_TRACE(("%s: dma_txfast\n", di->name));
+ 
+ 	txout = di->txout;
++	if (NEXTTXD(txout) == di->txin)
++		goto outoftxd;
++	memset(&di->txp_dmah[txout], 0, sizeof(*di->txp_dmah));
+ 
+ 	/*
+ 	 * Walk the chain of packet buffers
+@@ -2283,7 +2307,7 @@ dma32_txfast(dma_info_t *di, void *p0, bool commit)
+ 			goto outoftxd;
+ 
+ 		if (len == 0)
+-			continue;
++			goto outoftxd;
+ 
+ 		if (DMASGLIST_ENAB)
+ 			bzero(&di->txp_dmah[txout], sizeof(hnddma_seg_map_t));
+@@ -2299,7 +2323,7 @@ dma32_txfast(dma_info_t *di, void *p0, bool commit)
+ 			map = &di->txp_dmah[txout];
+ 
+ 			/* See if all the segments can be accounted for */
+-			if (map->nsegs > (uint)(di->ntxd - NTXDACTIVE(di->txin, di->txout) - 1))
++			if (!map->nsegs || map->nsegs > (uint)(di->ntxd - NTXDACTIVE(di->txin, di->txout) - 1))
+ 				goto outoftxd;
+ 
+ 			nsegs = map->nsegs;
+@@ -2346,27 +2370,8 @@ dma32_txfast(dma_info_t *di, void *p0, bool commit)
+ 	/* save the packet */
+ 	di->txp[PREVTXD(txout)] = p0;
+ 
+-	/*
+-	 * WL-SHADOW-PATCH: tx-ring trace.
+-	 *
+-	 * fid is the TxFrameID the driver has put in the packet, read straight
+-	 * out of the buffer at the moment it is handed to the hardware. On
+-	 * corerev 42 the AC transmit header (d11actxh) starts with PktInfo and
+-	 * TxFrameID sits at offset 12 - see vendor/include/d11.h:1387.
+-	 *
+-	 * This is the discriminator for the transmit-status mismatch. Compare
+-	 * this value against the pair wlc_dotxstatus() complains about:
+-	 *   fid here == txs->frameid  -> the buffer's ID changed after queueing
+-	 *   fid here == txh->TxFrameID -> the hardware read something the CPU
+-	 *                                 never wrote there
+-	 * %px, not %p: hashed pointers cannot be correlated across lines, and
+-	 * di is what separates the six same-named rings on one radio.
+-	 */
+-	WL_DMA_TRACE("%s di=%px in=%u out=%u->%u slot=%u p=%px len=%u fid=0x%04x",
+-		     di->name, di, di->txin, di->txout, txout, PREVTXD(txout),
+-		     p0, PKTLEN(di->osh, p0),
+-		     *(const uint16 *)((const uint8 *)PKTDATA(di->osh, p0) + 12));
+-
++	/* No CPU reads of payload while mapped for the device. */
++	dma_wmb();
+ 	/* bump the tx descriptor index */
+ 	di->txout = txout;
+ 
+@@ -2380,6 +2385,8 @@ dma32_txfast(dma_info_t *di, void *p0, bool commit)
+ 	return (0);
+ 
+ outoftxd:
++	if (NEXTTXD(di->txout) != di->txin)
++		wl_tx_unmap(di->osh, &di->txp_dmah[di->txout]);
+ 	DMA_ERROR(("%s: dma_txfast: out of txds\n", di->name));
+ 	PKTFREE(di->osh, p0, TRUE);
+ 	di->hnddma.txavail = 0;
+@@ -2444,20 +2451,13 @@ dma32_getnexttxp(dma_info_t *di, txd_range_t range)
+ 		goto bogus;
+ 
+ 	for (i = start; i != end && !txp; i = NEXTTXD(i)) {
+-		dmaaddr_t pa;
+-		hnddma_seg_map_t *map = NULL;
+-		uint size, j, nsegs;
+-
+-		PHYSADDRLOSET(pa, (BUS_SWAP32(R_SM(&di->txd32[i].addr)) - di->dataoffsetlow));
+-		PHYSADDRHISET(pa, 0);
++		hnddma_seg_map_t *map = &di->txp_dmah[i];
++		uint j, nsegs = map->nsegs;
+ 
+-		if (DMASGLIST_ENAB) {
+-			map = &di->txp_dmah[i];
+-			size = map->origsize;
+-			nsegs = map->nsegs;
+-		} else {
+-			size = (BUS_SWAP32(R_SM(&di->txd32[i].ctrl)) & CTRL_BC_MASK);
+-			nsegs = 1;
++		/* Do not release a chain until its last descriptor completes. */
++		if (!nsegs || nsegs > (uint)NTXDACTIVE(i, end)) {
++			di->xs0cd = i;
++			break;
+ 		}
+ 
+ 		for (j = nsegs; j > 0; j--) {
+@@ -2468,11 +2468,7 @@ dma32_getnexttxp(dma_info_t *di, txd_range_t range)
+ 			if (j > 1)
+ 				i = NEXTTXD(i);
+ 		}
+-#ifdef BCM_SECURE_DMA
+-		SECURE_DMA_UNMAP(di->osh, pa, size, DMA_TX, NULL, NULL, &di->sec_cma_info_tx, 0);
+-#else
+-		DMA_UNMAP(di->osh, pa, size, DMA_TX, txp, map);
+-#endif
++		wl_tx_unmap(di->osh, map);
+ 	}
+ 
+ 	di->txin = i;
+@@ -2493,7 +2489,6 @@ dma32_getnextrxp(dma_info_t *di, bool forceall)
+ {
+ 	uint16 i, curr;
+ 	void *rxp;
+-	dmaaddr_t pa;
+ 	/* if forcing, dma engine must be disabled */
+ 	ASSERT(!forceall || !dma32_rxenabled(di));
+ 
+@@ -2518,17 +2513,8 @@ dma32_getnextrxp(dma_info_t *di, bool forceall)
+ 	ASSERT(rxp);
+ 	di->rxp[i] = NULL;
+ 
+-	PHYSADDRLOSET(pa, (BUS_SWAP32(R_SM(&di->rxd32[i].addr)) - di->dataoffsetlow));
+-	PHYSADDRHISET(pa, 0);
+-
+-	/* clear this packet from the descriptor ring */
+-#ifdef BCM_SECURE_DMA
+-	SECURE_DMA_UNMAP(di->osh, pa, di->rxbufsize, DMA_RX, NULL, NULL, &di->sec_cma_info_rx, 0);
+-#else
+-	DMA_UNMAP(di->osh, pa,
+-	          di->rxbufsize, DMA_RX, rxp, &di->rxp_dmah[i]);
+-#endif
+-
++	/* Address extension bits may be encoded in the descriptor. */
++	osl_dma_unmap(di->osh, di->rxp_dmah[i].segs[0].addr, di->rxbufsize, DMA_RX);
+ 	W_SM(&di->rxd32[i].addr, 0xdeadbeef);
+ 
+ 	di->rxin = NEXTRXD(i);
+@@ -2602,6 +2588,7 @@ dma32_txrotate(dma_info_t *di)
+ 	di->hnddma.txavail = di->ntxd - NTXDACTIVE(di->txin, di->txout) - 1;
+ 
+ 	/* kick the chip */
++	dma_wmb();
+ 	W_REG(di->osh, &di->d32txregs->ptr, I2B(di->txout, dma32dd_t));
+ }
+ 
+@@ -2971,6 +2958,8 @@ dma64_txunframed(dma_info_t *di, void *buf, uint len, bool commit)
+ 	pa = SECURE_DMA_MAP(di->osh, buf, len, DMA_TX, NULL, NULL, &di->sec_cma_info_tx, 0);
+ #else
+ 	pa = DMA_MAP(di->osh, buf, len, DMA_TX, NULL, &di->txp_dmah[txout]);
++	if (pa == DMA_MAPPING_ERROR)
++		goto outoftxd;
+ #endif
+ 
+ 	flags = (D64_CTRL1_SOF | D64_CTRL1_IOC | D64_CTRL1_EOF);
+@@ -2981,6 +2970,7 @@ dma64_txunframed(dma_info_t *di, void *buf, uint len, bool commit)
+ 	dma64_dd_upd(di, di->txd64, pa, txout, &flags, len);
+ 	ASSERT(di->txp[txout] == NULL);
+ 
++	dma_wmb();
+ 	/* save the buffer pointer - used by dma_getpos */
+ 	di->txp[txout] = buf;
+ 
+@@ -3025,6 +3015,9 @@ dma64_txfast(dma_info_t *di, void *p0, bool commit)
+ 	DMA_TRACE(("%s: dma_txfast\n", di->name));
+ 
+ 	txout = di->txout;
++	if (NEXTTXD(txout) == di->txin)
++		goto outoftxd;
++	memset(&di->txp_dmah[txout], 0, sizeof(*di->txp_dmah));
+ 	war = (di->hnddma.dmactrlflags & DMA_CTRL_DMA_AVOIDANCE_WAR) ? TRUE : FALSE;
+ 
+ 	/*
+@@ -3047,7 +3040,7 @@ dma64_txfast(dma_info_t *di, void *p0, bool commit)
+ 			goto outoftxd;
+ 
+ 		if (len == 0)
+-			continue;
++			goto outoftxd;
+ 
+ 		/* get physical address of buffer start */
+ 		if (DMASGLIST_ENAB)
+@@ -3071,7 +3064,7 @@ dma64_txfast(dma_info_t *di, void *p0, bool commit)
+ 			map = &di->txp_dmah[txout];
+ 
+ 			/* See if all the segments can be accounted for */
+-			if (map->nsegs > (uint)(di->ntxd - NTXDACTIVE(di->txin, di->txout) - 1))
++			if (!map->nsegs || map->nsegs > (uint)(di->ntxd - NTXDACTIVE(di->txin, di->txout) - 1))
+ 				goto outoftxd;
+ 
+ 			nsegs = map->nsegs;
+@@ -3164,38 +3157,8 @@ dma64_txfast(dma_info_t *di, void *p0, bool commit)
+ 	/* save the packet */
+ 	di->txp[PREVTXD(txout)] = p0;
+ 
+-	/* WL-SHADOW-PATCH: tx-ring trace. */
+-	{
+-		/*
+-		 * The first 16 bytes of the buffer, raw. The previous attempt read
+-		 * offset 12 as d11actxh.PktInfo.TxFrameID and got 0x18/0x1a/0x10 -
+-		 * small values tracking packet length, not frame IDs - so the
+-		 * assumption about what sits at PKTDATA is wrong. Dump it rather
+-		 * than guess again at the layout.
+-		 */
+-		const uint8 *h = (const uint8 *)PKTDATA(di->osh, p0);
+-
+-		/*
+-		 * fid is TxFrameID as the driver has written it. The offset was
+-		 * derived from the previous dump rather than from d11.h, which
+-		 * describes a layout shifted 4 bytes from what is actually here:
+-		 * the chanspec lands at byte 10 (0x1808 on wl0, 0xd826 on wl1 -
+-		 * exactly what wldiag reports), and FrameLen at byte 14 reads
+-		 * len-124, the 124-byte d11actxh. Both put PktInfo at byte 4, so
+-		 * TxFrameID (PktInfo+12) is at byte 16.
+-		 */
+-		WL_DMA_TRACE("%s di=%px in=%u out=%u->%u slot=%u p=%px len=%u "
+-			     "fid=%04x flen=%u chspec=%04x "
+-			     "hdr=%02x%02x %02x%02x %02x%02x %02x%02x %02x%02x %02x%02x",
+-			     di->name, di, di->txin, di->txout, txout, PREVTXD(txout),
+-			     p0, PKTLEN(di->osh, p0),
+-			     h[16] | (h[17] << 8),
+-			     h[14] | (h[15] << 8),
+-			     h[10] | (h[11] << 8),
+-			     h[0], h[1], h[2], h[3], h[4], h[5],
+-			     h[6], h[7], h[8], h[9], h[18], h[19]);
+-	}
+-
++	/* No CPU reads of payload while mapped for the device. */
++	dma_wmb();
+ 	/* bump the tx descriptor index */
+ 	di->txout = txout;
+ 
+@@ -3209,6 +3172,8 @@ dma64_txfast(dma_info_t *di, void *p0, bool commit)
+ 	return (0);
+ 
+ outoftxd:
++	if (NEXTTXD(di->txout) != di->txin)
++		wl_tx_unmap(di->osh, &di->txp_dmah[di->txout]);
+ 	DMA_ERROR(("%s: dma_txfast: out of txds !!!\n", di->name));
+ 	PKTFREE(di->osh, p0, TRUE);
+ 	di->hnddma.txavail = 0;
+@@ -3273,30 +3238,13 @@ dma64_getnexttxp(dma_info_t *di, txd_range_t range)
+ 		goto bogus;
+ 
+ 	for (i = start; i != end && !txp; i = NEXTTXD(i)) {
+-		hnddma_seg_map_t *map = NULL;
+-		uint size, j, nsegs;
+-
+-#if ((!defined(__mips__) && !defined(BCM47XX_CA9)) || defined(__NetBSD__)) || \
+-	defined(BCM_SECURE_DMA)
+-		dmaaddr_t pa;
+-		PHYSADDRLOSET(pa, (BUS_SWAP32(R_SM(&di->txd64[i].addrlow)) - di->dataoffsetlow));
+-		PHYSADDRHISET(pa, (BUS_SWAP32(R_SM(&di->txd64[i].addrhigh)) - di->dataoffsethigh));
+-#endif
++		hnddma_seg_map_t *map = &di->txp_dmah[i];
++		uint j, nsegs = map->nsegs;
+ 
+-		if (DMASGLIST_ENAB) {
+-			map = &di->txp_dmah[i];
+-			size = map->origsize;
+-			nsegs = map->nsegs;
+-			if (nsegs > (uint)NTXDACTIVE(i, end)) {
+-				di->xs0cd = i;
+-				break;
+-			}
+-		} else {
+-#if ((!defined(__mips__) && !defined(BCM47XX_CA9)) || defined(__NetBSD__)) || \
+-	defined(BCM_SECURE_DMA)
+-			size = (BUS_SWAP32(R_SM(&di->txd64[i].ctrl2)) & D64_CTRL2_BC_MASK);
+-#endif
+-			nsegs = 1;
++		/* Do not release a chain until its last descriptor completes. */
++		if (!nsegs || nsegs > (uint)NTXDACTIVE(i, end)) {
++			di->xs0cd = i;
++			break;
+ 		}
+ 
+ 		for (j = nsegs; j > 0; j--) {
+@@ -3310,34 +3258,10 @@ dma64_getnexttxp(dma_info_t *di, txd_range_t range)
+ 			if (j > 1)
+ 				i = NEXTTXD(i);
+ 		}
+-
+-#if ((!defined(__mips__) && !defined(BCM47XX_CA9)) || defined(__NetBSD__))
+-		DMA_UNMAP(di->osh, pa, size, DMA_TX, txp, map);
+-#endif
+-
+-#ifdef BCM_SECURE_DMA
+-	SECURE_DMA_UNMAP(di->osh, pa, size, DMA_TX, NULL, NULL, &di->sec_cma_info_tx, 0);
+-#endif
+-	}
+-
+-	/*
+-	 * WL-SHADOW-PATCH: the same TxFrameID field, read back at completion.
+-	 *
+-	 * At queue time the ID in the buffer always matches what the hardware
+-	 * later reports (five for five). The driver nonetheless reads an older,
+-	 * previously-valid ID out of the packet. Two ways that happens: the
+-	 * buffer contents changed while in flight, or this is not the packet
+-	 * whose status arrived. Printing the ID from the returned packet, here,
+-	 * separates them - if it matches what txfast logged for this slot, the
+-	 * buffer is intact and the packet is simply the wrong one.
+-	 */
+-	if (txp != NULL) {
+-		const uint8 *h = (const uint8 *)PKTDATA(di->osh, txp);
+-
+-		WL_DMA_TRACE("%s di=%px reclaim slot=%u p=%px fid=%04x",
+-			     di->name, di, i, txp, h[16] | (h[17] << 8));
++		wl_tx_unmap(di->osh, map);
+ 	}
+ 
++	/* Unframed TX returns a raw buffer, not a packet shadow. */
+ 	di->txin = i;
+ 
+ 	/* tx flow control */
+@@ -3385,6 +3309,9 @@ dma64_getnextrxp(dma_info_t *di, bool forceall)
+ 	rxp = di->rxp[i];
+ 	ASSERT(rxp);
+ 	di->rxp[i] = NULL;
++#ifdef BCM47XX_CA9
++	osl_dma_unmap(di->osh, di->rxp_dmah[i].segs[0].addr, di->rxbufsize, DMA_RX);
++#endif
+ 
+ #if ((!defined(__mips__) && !defined(BCM47XX_CA9)) || defined(__NetBSD__)) || \
+ 	defined(BCM_SECURE_DMA)
+@@ -3491,6 +3418,7 @@ dma64_txrotate(dma_info_t *di)
+ 	di->hnddma.txavail = di->ntxd - NTXDACTIVE(di->txin, di->txout) - 1;
+ 
+ 	/* kick the chip */
++	dma_wmb();
+ 	W_REG(di->osh, &di->d64txregs->ptr, di->xmtptrbase + I2B(di->txout, dma64dd_t));
+ }
+ 
+diff --git a/vendor/shared/hndpmu.c b/vendor/shared/hndpmu.c
+index 2ad4d3a..7eed19d 100644
+--- a/vendor/shared/hndpmu.c
++++ b/vendor/shared/hndpmu.c
+@@ -52,7 +52,7 @@
+ #ifdef BCMDBG
+ #define	PMU_MSG(args)	printf args
+ #else
+-#define	PMU_MSG(args)
++#define	PMU_MSG(args) do { } while (0)
+ #endif	/* BCMDBG */
+ 
+ /* To check in verbose debugging messages not intended
+@@ -2010,6 +2010,7 @@ si_pmu_res_masks(si_t *sih, uint32 *pmin, uint32 *pmax)
+ 			min_mask = 0x103;
+ 		}
+ 		/* Continue - Don't break */
++		fallthrough;
+ 	case BCM43460_CHIP_ID:
+ 
+ 	case BCM43526_CHIP_ID:
+@@ -2379,6 +2380,7 @@ BCMATTACHFN(si_pmu_res_init)(si_t *sih, osl_t *osh)
+ 			tmp |= (1 << PMU_CC3_ENABLE_SDIO_WAKEUP_SHIFT);
+ 			W_REG(osh, &cc->chipcontrol_data, tmp);
+ 		}
++		fallthrough;
+ 	case BCM43142_CHIP_ID:
+ 	case BCM4334_CHIP_ID:
+ 		/* Optimize resources up/down timers */
+@@ -7430,6 +7432,7 @@ BCMATTACHFN(si_pmu_swreg_init)(si_t *sih, osl_t *osh)
+ 		if (CHIPREV(sih->chiprev) == 0)
+ 			si_pmu_regcontrol(sih, 2, 0x400000, 0x400000);
+ 
++		fallthrough;
+ 	case BCM43362_CHIP_ID:
+ 	case BCM4330_CHIP_ID:
+ 		cbuck_mv = (uint16)getintvar(NULL, "cbuckout");
+diff --git a/vendor/shared/linux_osl.c b/vendor/shared/linux_osl.c
+index 18f532b..b0a3559 100644
+--- a/vendor/shared/linux_osl.c
++++ b/vendor/shared/linux_osl.c
+@@ -1363,7 +1363,14 @@ void*
+ osl_dma_alloc_consistent(osl_t *osh, uint size, uint16 align_bits, uint *alloced, ulong *pap)
+ {
+ 	void *va;
+-	uint16 align = (1 << align_bits);
++	uint align;
++	const uint requested = size;
++
++	if (align_bits >= 31 || !size)
++		return NULL;
++	align = 1U << align_bits;
++	if (size > ~0U - align)
++		return NULL;
+ 	ASSERT((osh && (osh->magic == OS_HANDLE_MAGIC)));
+ 
+ 	if (!ISALIGNED(DMA_CONSISTENT_ALIGN, align))
+@@ -1371,9 +1378,19 @@ osl_dma_alloc_consistent(osl_t *osh, uint size, uint16 align_bits, uint *alloced
+ 	*alloced = size;
+ #ifdef __ARM_ARCH_7A__
+ #ifndef	BCM_SECURE_DMA
+-	va = kmalloc(size, GFP_ATOMIC | __GFP_ZERO);
+-	if (va)
+-		*pap = (ulong)__virt_to_phys((ulong)va);
++	{
++		dma_addr_t bus;
++
++		static_assert(sizeof(dma_addr_t) == sizeof(uint));
++		va = wl_take_probe_ring(osh->pdev, size, &bus);
++		if (!va)
++			va = dma_alloc_coherent(WL_PDEV_DEV(osh->pdev), size, &bus, GFP_ATOMIC);
++		printk(KERN_INFO "wl: coherent dev=%s requested=%u bytes=%u align=%u result=%s\n",
++		       dev_name(WL_PDEV_DEV(osh->pdev)), requested, size, align,
++		       va ? "ok" : "failed");
++		if (va)
++			*pap = bus;
++	}
+ #else
+ 	va = osl_sec_dma_alloc_consistent(osh, size, align_bits, pap);
+ #endif /* __ARM_ARCH_7A__ */
+@@ -1390,59 +1407,34 @@ osl_dma_free_consistent(osl_t *osh, void *va, uint size, ulong pa)
+ 
+ #ifdef __ARM_ARCH_7A__
+ #ifndef BCM_SECURE_DMA
+-	kfree(va);
++	dma_free_coherent(WL_PDEV_DEV(osh->pdev), size, va, (dma_addr_t)pa);
+ #endif /* BCM_SECURE_DMA */
+ #else
+ 	pci_free_consistent(osh->pdev, size, va, (dma_addr_t)pa);
+ #endif /* __ARM_ARCH_7A__ */
+ }
+ 
++#include "wl_dma_segments.h"
++
+ uint BCMFASTPATH
+ osl_dma_map(osl_t *osh, void *va, uint size, int direction, void *p, hnddma_seg_map_t *dmah)
+ {
+-	int dir;
+-
+-	ASSERT((osh && (osh->magic == OS_HANDLE_MAGIC)));
+-	dir = (direction == DMA_TX)? PCI_DMA_TODEVICE: PCI_DMA_FROMDEVICE;
++	ASSERT(osh && osh->magic == OS_HANDLE_MAGIC);
++	return wl_dma_map_buffers(osh, va, size, direction, p, dmah);
++}
+ 
+-#if defined(__ARM_ARCH_7A__) && defined(BCMDMASGLISTOSL)
+-	if (dmah != NULL) {
+-		int32 nsegs, i, totsegs = 0, totlen = 0;
+-		struct scatterlist *sg, _sg[MAX_DMA_SEGS * 2];
+-		struct sk_buff *skb;
+-		for (skb = (struct sk_buff *)p; skb != NULL; skb = PKTNEXT(osh, skb)) {
+-			sg = &_sg[totsegs];
+-			if (skb_is_nonlinear(skb)) {
+-				nsegs = skb_to_sgvec(skb, sg, 0, PKTLEN(osh, skb));
+-				ASSERT((nsegs > 0) && (totsegs + nsegs <= MAX_DMA_SEGS));
+-				pci_map_sg(osh->pdev, sg, nsegs, dir);
+-			} else {
+-				nsegs = 1;
+-				ASSERT(totsegs + nsegs <= MAX_DMA_SEGS);
+-				sg->page_link = 0;
+-				sg_set_buf(sg, PKTDATA(osh, skb), PKTLEN(osh, skb));
+-#ifdef	CTFMAP
+-				/* Map size bytes (not skb->len) for ctf bufs */
+-				pci_map_single(osh->pdev, PKTDATA(osh, skb),
+-				    PKTISCTF(osh, skb) ? CTFMAPSZ : PKTLEN(osh, skb), dir);
+-#else
+-				pci_map_single(osh->pdev, PKTDATA(osh, skb), PKTLEN(osh, skb), dir);
+-#endif
+-			}
+-			totsegs += nsegs;
+-			totlen += PKTLEN(osh, skb);
+-		}
+-		dmah->nsegs = totsegs;
+-		dmah->origsize = totlen;
+-		for (i = 0, sg = _sg; i < totsegs; i++, sg++) {
+-			dmah->segs[i].addr = sg_phys(sg);
+-			dmah->segs[i].length = sg->length;
+-		}
+-		return dmah->segs[0].addr;
+-	}
+-#endif /* __ARM_ARCH_7A__ && BCMDMASGLISTOSL */
++/* Direct binary callers only. Keep ordinary C ring traffic separate. */
++#include "wl_lab_dma.h"
++uint wl_lab_dma_map(osl_t *osh, void *va, uint size, int direction, void *p,
++		    hnddma_seg_map_t *map);
++uint wl_lab_dma_map(osl_t *osh, void *va, uint size, int direction, void *p,
++		    hnddma_seg_map_t *map)
++{
++	unsigned long site = (unsigned long)__builtin_return_address(0);
++	uint bus = osl_dma_map(osh, va, size, direction, p, map);
+ 
+-	return (pci_map_single(osh->pdev, va, size, dir));
++	wl_lab_dma_record(site, direction == DMA_RX, !map, !p, bus == DMA_MAPPING_ERROR);
++	return bus;
+ }
+ 
+ void BCMFASTPATH
+diff --git a/vendor/shared/siutils.c b/vendor/shared/siutils.c
+index 4ad8dd1..659f9c6 100644
+--- a/vendor/shared/siutils.c
++++ b/vendor/shared/siutils.c
+@@ -1067,11 +1067,13 @@ BCMATTACHFN(si_doattach)(si_info_t *sii, uint devid, osl_t *osh, void *regs,
+ 	}
+ 
+ 	sih->bustype = bustype;
++#ifdef BCMBUSTYPE
+ 	if (bustype != BUSTYPE(bustype)) {
+ 		SI_ERROR(("si_doattach: bus type %d does not match configured bus type %d\n",
+ 			bustype, BUSTYPE(bustype)));
+ 		return NULL;
+ 	}
++#endif
+ 
+ 	/* bus/core/clk setup for register access */
+ 	if (!si_buscore_prep(sii, bustype, devid, sdh)) {
+diff --git a/vendor/shared/siutils_priv.h b/vendor/shared/siutils_priv.h
+index 6a00c9a..06ad51a 100644
+--- a/vendor/shared/siutils_priv.h
++++ b/vendor/shared/siutils_priv.h
+@@ -24,13 +24,13 @@
+ #ifdef BCMDBG
+ #define	SI_ERROR(args)	printf args
+ #else
+-#define	SI_ERROR(args)
++#define	SI_ERROR(args) do { } while (0)
+ #endif	/* BCMDBG */
+ 
+ #ifdef BCMDBG
+ #define	SI_MSG(args)	printf args
+ #else
+-#define	SI_MSG(args)
++#define	SI_MSG(args) do { } while (0)
+ #endif	/* BCMDBG */
+ 
+ #ifdef BCMDBG_SI
+diff --git a/vendor/shared/wl_dma_release.h b/vendor/shared/wl_dma_release.h
+new file mode 100644
+index 0000000..f6a8cd1
+--- /dev/null
++++ b/vendor/shared/wl_dma_release.h
+@@ -0,0 +1,11 @@
++/* Each original DMA mapping can span multiple descriptors. Unused
++ * records are zeroed by wl_dma_map_buffers. Bus address zero is valid. */
++static void
++wl_tx_unmap(osl_t *osh, hnddma_seg_map_t *map)
++{
++	uint i;
++
++	for (i = 0; i < MAX_DMA_SEGS && map->segs[i].length; i++)
++		osl_dma_unmap(osh, map->segs[i].addr, map->segs[i].length, DMA_TX);
++	memset(map, 0, sizeof(*map));
++}
+diff --git a/vendor/shared/wl_dma_segments.h b/vendor/shared/wl_dma_segments.h
+new file mode 100644
+index 0000000..1d41753
+--- /dev/null
++++ b/vendor/shared/wl_dma_segments.h
+@@ -0,0 +1,48 @@
++/* R7000 ARM32 streaming DMA. Keep the vendor segment record layout.
++ * The hardware workaround may split a mapping into two descriptors.
++ * Unmap by original lengths, never by the expanded descriptor count. */
++static uint
++wl_dma_map_buffers(osl_t *osh, void *va, uint size, int direction, void *p,
++                   hnddma_seg_map_t *map)
++{
++	int dir = direction == DMA_TX ? PCI_DMA_TODEVICE : PCI_DMA_FROMDEVICE;
++	struct sk_buff *skb = direction == DMA_TX && map ? p : NULL;
++	uint len = size;
++	void *data = va;
++	dma_addr_t bus;
++
++	if (map)
++		memset(map, 0, sizeof(*map));
++	do {
++		if (skb) {
++			data = PKTDATA(osh, skb);
++			len = PKTLEN(osh, skb);
++		}
++		if (!data || !len || (map && (map->nsegs >= MAX_DMA_SEGS ||
++		    len > ~0U - map->origsize)))
++			goto fail;
++		bus = pci_map_single(osh->pdev, data, len, dir);
++		if (dma_mapping_error(WL_PDEV_DEV(osh->pdev), bus))
++			goto fail;
++		if (!map)
++			return bus;
++		map->segs[map->nsegs].addr = bus;
++		map->segs[map->nsegs].length = len;
++		map->origsize += len;
++		map->nsegs++;
++		if (skb)
++			skb = PKTNEXT(osh, skb);
++	} while (skb);
++	return map->segs[0].addr;
++
++fail:
++	if (map) {
++		while (map->nsegs) {
++			hnddma_seg_t *seg = &map->segs[--map->nsegs];
++
++			pci_unmap_single(osh->pdev, seg->addr, seg->length, dir);
++		}
++		memset(map, 0, sizeof(*map));
++	}
++	return DMA_MAPPING_ERROR;
++}
+diff --git a/wl_lab_dma.h b/wl_lab_dma.h
+new file mode 100644
+index 0000000..5b46b1d
+--- /dev/null
++++ b/wl_lab_dma.h
+@@ -0,0 +1,5 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef WL_LAB_DMA_H
++#define WL_LAB_DMA_H
++void wl_lab_dma_record(unsigned long site, int rx, int no_map, int no_packet, int failed);
++#endif
+diff --git a/wl_shadow_ctfstubs.c b/wl_shadow_ctfstubs.c
+index 0985702..f989b83 100644
+--- a/wl_shadow_ctfstubs.c
++++ b/wl_shadow_ctfstubs.c
+@@ -47,6 +47,19 @@ void		*dnsmq_hit_hook;
+ struct emfc_info;
+ struct igsc_info;
+ 
++/* Private legacy ABI called by wl_apsta.o. */
++struct emfc_info *emfc_init(int8 *inst_id, void *emfi, osl_t *osh, void *wrapper);
++void emfc_exit(struct emfc_info *emfc);
++uint32 emfc_input(struct emfc_info *emfc, void *sdu, void *ifp,
++		  uint8 *iph, bool rt_port);
++void emfc_cfg_request_process(struct emfc_info *emfc, void *cfg);
++void *igsc_init(int8 *inst_id, void *igs_info, osl_t *osh, void *wrapper);
++void  igsc_exit(struct igsc_info *igsc_info);
++int32 igsc_sdb_interface_del(struct igsc_info *igsc_info, void *ifp);
++int32 igsc_interface_rtport_del(struct igsc_info *igsc_info, void *ifp);
++int  dpsta_register(int unit, void *info);
++void dpsta_recv(void *skb);
++
+ struct emfc_info *emfc_init(int8 *inst_id, void *emfi, osl_t *osh, void *wrapper)
+ {
+ 	return NULL;
+diff --git a/wl_shadow_debug.c b/wl_shadow_debug.c
+index ede36a0..6dad391 100644
+--- a/wl_shadow_debug.c
++++ b/wl_shadow_debug.c
+@@ -150,3 +150,58 @@ MODULE_PARM_DESC(rx_trace, "number of received frames to log (0 = off)");
+ int wl_xid_trace;
+ module_param_named(xid_trace, wl_xid_trace, int, 0644);
+ MODULE_PARM_DESC(xid_trace, "number of synthesized XID frames to log (0 = off)");
++
++#include "wl_lab_dma.h"
++
++/* Fixed-size, allocation-free counters. Only root can read the report.
++ * A site is the ARM return PC, one instruction after the call. */
++struct wl_lab_site {
++	unsigned long pc;
++	atomic_t calls, rx, no_map, no_packet, errors;
++};
++static struct wl_lab_site lab_sites[12];
++static atomic_t lab_overflow = ATOMIC_INIT(0);
++
++void wl_lab_dma_record(unsigned long site, int rx, int no_map, int no_packet, int failed)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(lab_sites); i++) {
++		struct wl_lab_site *s = &lab_sites[i];
++		unsigned long pc = READ_ONCE(s->pc);
++
++		if (!pc)
++			pc = cmpxchg(&s->pc, 0UL, site);
++		if (pc && pc != site)
++			continue;
++		atomic_inc(&s->calls);
++		atomic_add(rx, &s->rx);
++		atomic_add(no_map, &s->no_map);
++		atomic_add(no_packet, &s->no_packet);
++		atomic_add(failed, &s->errors);
++		return;
++	}
++	atomic_inc(&lab_overflow);
++}
++
++static int lab_dma_get(char *buf, const struct kernel_param *kp)
++{
++	unsigned int i;
++	int n = scnprintf(buf, PAGE_SIZE, "overflow=%u\nsite calls rx no_map no_packet errors\n",
++			  atomic_read(&lab_overflow));
++
++	for (i = 0; i < ARRAY_SIZE(lab_sites); i++) {
++		struct wl_lab_site *s = &lab_sites[i];
++		unsigned long pc = READ_ONCE(s->pc);
++
++		if (pc)
++			n += scnprintf(buf + n, PAGE_SIZE - n, "%pS %u %u %u %u %u\n",
++				       (void *)(pc - 4), atomic_read(&s->calls),
++				       atomic_read(&s->rx), atomic_read(&s->no_map),
++				       atomic_read(&s->no_packet), atomic_read(&s->errors));
++	}
++	return n;
++}
++static const struct kernel_param_ops lab_dma_ops = { .get = lab_dma_get };
++module_param_cb(lab_dma, &lab_dma_ops, NULL, 0400);
++MODULE_PARM_DESC(lab_dma, "Read-only counters for direct vendor DMA calls");
+diff --git a/wl_shadow_nvram.c b/wl_shadow_nvram.c
+index 3dc6bf9..1f6e584 100644
+--- a/wl_shadow_nvram.c
++++ b/wl_shadow_nvram.c
+@@ -22,6 +22,13 @@
+ #include <linux/slab.h>
+ #include <linux/string.h>
+ #include <linux/bcm47xx_nvram.h>
++#include "wl_shadow.h"
++
++/* bcmnvram.h uses the legacy OSL type namespace. Keep this kernel
++ * translation unit independent of it while matching its public API. */
++int nvram_init(void *sih);
++char *nvram_get(const char *name);
++int nvram_getall(char *buf, int count);
+ 
+ static char *wl_nvram_buf;	/* NUL-separated name=value entries */
+ static size_t wl_nvram_len;
+diff --git a/wl_shadow_pci.c b/wl_shadow_pci.c
+index 06a050b..8dd088b 100644
+--- a/wl_shadow_pci.c
++++ b/wl_shadow_pci.c
+@@ -15,11 +15,18 @@
+ #include <linux/kernel.h>
+ #include <linux/slab.h>
+ #include <linux/pci.h>
++#include <linux/dma-mapping.h>
+ #include <linux/errno.h>
+ 
+ #include "wl_shadow_pci.h"
+ #include "wl_shadow.h"
+ 
++/* build_id_table copies exactly the legacy prefix into each modern entry. */
++static_assert(sizeof(void *) == 4);
++static_assert(offsetof(struct pci_device_id, driver_data) == 24);
++static_assert(offsetof(struct pci_device_id, override_only) == WL236_PCI_DEVICE_ID_SIZEOF);
++static_assert(sizeof(struct pci_device_id) == 32);
++
+ /* ---- the blob's 2.6.36 struct pci_driver ---------------------------- */
+ 
+ #define B236(p, off, type)	(*(type *)((u8 *)(p) + (off)))
+@@ -115,6 +122,45 @@ static struct wl_pci_dev_shadow *pdev_shadow_new(struct pci_dev *real)
+ 
+ /* ---- trampolines ----------------------------------------------------- */
+ 
++/* Use the sleepable PCI probe context, never a packet path or a blob lock.
++ * A slot handed to OSL is freed by its normal DMA_FREE_CONSISTENT path.
++ * Only unclaimed slots belong to this reserve after probe returns. */
++void *wl_take_probe_ring(struct pci_dev *real, unsigned int size, dma_addr_t *bus)
++{
++	struct wl_pci_dev_shadow *sh;
++	unsigned int i;
++
++	if (size != WL_RING_BYTES || in_interrupt() || !real)
++		return NULL;
++	sh = pci_get_drvdata(real);
++	if (!sh || READ_ONCE(sh->probe_task) != current || !sh->reserved)
++		return NULL;
++	i = --sh->reserved;
++	*bus = sh->rings[i].bus;
++	return sh->rings[i].cpu;
++}
++
++static void reserve_probe_rings(struct wl_pci_dev_shadow *sh)
++{
++	struct device *dev = &sh->real->dev;
++
++	if (sh->real->vendor != 0x14e4 || sh->real->device != 0x4360 ||
++	    dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32)))
++		return;
++	while (sh->reserved < WL_RING_COUNT) {
++		unsigned int i = sh->reserved;
++
++		sh->rings[i].cpu = dma_alloc_coherent(dev, WL_RING_BYTES,
++						     &sh->rings[i].bus, GFP_KERNEL);
++		if (!sh->rings[i].cpu)
++			break;
++		sh->reserved++;
++	}
++	pr_info("wl: %s reserved %u coherent rings of %u bytes\n",
++		dev_name(dev), sh->reserved, WL_RING_BYTES);
++	WRITE_ONCE(sh->probe_task, current);
++}
++
+ static int wl_pci_probe_tramp(struct pci_dev *real,
+ 			      const struct pci_device_id *id)
+ {
+@@ -142,7 +188,15 @@ static int wl_pci_probe_tramp(struct pci_dev *real,
+ 
+ 	pci_set_drvdata(real, sh);
+ 
++	reserve_probe_rings(sh);
+ 	ret = fn(sh->s236, blob_id);
++	WRITE_ONCE(sh->probe_task, NULL);
++	while (sh->reserved) {
++		unsigned int i = --sh->reserved;
++
++		dma_free_coherent(&real->dev, WL_RING_BYTES, sh->rings[i].cpu,
++				  sh->rings[i].bus);
++	}
+ 	if (ret) {
+ 		pci_set_drvdata(real, NULL);
+ 		kfree(sh);
+@@ -276,7 +330,18 @@ int wl_shim_pci_enable_device(void *blob_pdev)
+ {
+ 	struct pci_dev *real = wl_pci_dev_real(blob_pdev);
+ 
+-	return real ? pci_enable_device(real) : -ENODEV;
++	int err;
++
++	if (!real)
++		return -ENODEV;
++	err = pci_enable_device(real);
++	if (err)
++		return err;
++	/* The binary OSL entry points pass bus addresses as u32. */
++	err = dma_set_mask_and_coherent(&real->dev, DMA_BIT_MASK(32));
++	if (err)
++		pci_disable_device(real);
++	return err;
+ }
+ 
+ void wl_shim_pci_disable_device(void *blob_pdev)
+diff --git a/wl_shadow_pci.h b/wl_shadow_pci.h
+index 396bb9b..70d930d 100644
+--- a/wl_shadow_pci.h
++++ b/wl_shadow_pci.h
+@@ -30,12 +30,24 @@
+ 
+ #define WL_PCI_DEV_SHADOW_MAGIC 0x57315044u	/* "W1PD" */
+ 
++/* R7000 BCM4360: six TX descriptor rings and one RX ring per device. */
++#define WL_RING_COUNT 7
++#define WL_RING_BYTES (32U * 1024U)
++
+ struct wl_pci_dev_shadow {
+ 	u8		s236[WL236_PCI_DEV_SIZEOF];	/* what the blob sees */
+ 	struct pci_dev	*real;
+ 	u32		magic;
++	struct task_struct *probe_task;
++	unsigned int reserved;
++	struct {
++		void *cpu;
++		dma_addr_t bus;
++	} rings[WL_RING_COUNT];
+ };
+ 
++void *wl_take_probe_ring(struct pci_dev *real, unsigned int size, dma_addr_t *bus);
++
+ static_assert(offsetof(struct wl_pci_dev_shadow, s236) == 0,
+ 	      "s236 must be first: the blob's pointer is cast, not offset");
+ 
+diff --git a/wl_shadow_skb.c b/wl_shadow_skb.c
+index f125812..61ff42d 100644
+--- a/wl_shadow_skb.c
++++ b/wl_shadow_skb.c
+@@ -215,7 +215,10 @@ void *wl_skb_wrap(struct sk_buff *real)
+ {
+ 	struct wl_skb_shadow *sh;
+ 
+-	if (!real)
++	/* The old driver sees a flat buffer. Linearize before recording
++	 * data pointers in the shadow, while callers can still drop on OOM.
++	 * Do not enable scatter-gather offload with this adapter. */
++	if (!real || skb_linearize(real))
+ 		return NULL;
+ 
+ 	/* GFP_ATOMIC: this runs on the receive and transmit paths. */
+@@ -459,21 +462,6 @@ __be16 wl_shim_eth_type_trans(void *blob_skb, void *blob_dev)
+ 	return proto;
+ }
+ 
+-/*
+- * Scatter-gather DMA mapping. linux_osl.c calls this on a shadow, so the
+- * unwrap is mandatory - passing the shadow straight to the kernel would have
+- * it read fragment state at 2.6.36 offsets.
+- */
+-int wl_shim_skb_to_sgvec(void *blob_skb, struct scatterlist *sg,
+-			 int offset, int len)
+-{
+-	struct sk_buff *real = wl_skb_unwrap(blob_skb);
+-
+-	if (!real)
+-		return -EINVAL;
+-	return skb_to_sgvec(real, sg, offset, len);
+-}
+-
+ /* ---- lifecycle ------------------------------------------------------ */
+ 
+ void wl_shadow_skb_exit(void)
+diff --git a/wl_shadow_skb.h b/wl_shadow_skb.h
+index 0279944..ac8b37c 100644
+--- a/wl_shadow_skb.h
++++ b/wl_shadow_skb.h
+@@ -206,8 +206,4 @@ void   *wl_shim_skb_pull(void *blob_skb, unsigned int len);
+ int     wl_shim_netif_rx(void *blob_skb);
+ __be16  wl_shim_eth_type_trans(void *blob_skb, void *blob_dev);
+ 
+-struct scatterlist;
+-int     wl_shim_skb_to_sgvec(void *blob_skb, struct scatterlist *sg,
+-			     int offset, int len);
+-
+ #endif /* WL_SHADOW_SKB_H */
+diff --git a/wl_shim_removed.c b/wl_shim_removed.c
+index ecc5d98..4ba3b62 100644
+--- a/wl_shim_removed.c
++++ b/wl_shim_removed.c
+@@ -68,6 +68,21 @@
+ #undef __arm_ioremap
+ #undef __iounmap
+ 
++/* Private legacy ABI called by wl_apsta.o. */
++void __memzero(void *ptr, __kernel_size_t n);
++void warn_slowpath_null(const char *file, const int line);
++void flush_scheduled_work(void);
++void __iomem *__arm_ioremap(phys_addr_t phys_addr, size_t size, unsigned int mtype);
++void __iounmap(volatile void __iomem *addr);
++unsigned long __copy_from_user(void *to, const void __user *from, unsigned long n);
++unsigned long __copy_to_user(void __user *to, const void *from, unsigned long n);
++void _set_bit_le(int nr, volatile unsigned long *p);
++int _test_and_set_bit_le(int nr, volatile unsigned long *p);
++int _test_and_clear_bit_le(int nr, volatile unsigned long *p);
++struct proc_dir_entry *create_proc_entry(const char *name, umode_t mode,
++					 struct proc_dir_entry *parent);
++void wl_shim_remove_proc_entry(const char *name, struct proc_dir_entry *parent);
++
+ /* ------------------------------------------------------------------ *
+  * Genuinely straightforward: semantics are preserved.
+  * ------------------------------------------------------------------ */
+@@ -316,6 +331,13 @@ module_exit(wl_shim_exit);
+ #undef dev_set_drvdata
+ #undef printk
+ 
++/* Only visible after the modern kernel helpers have been renamed. */
++int schedule_work(struct work_struct *work);
++int schedule_work_on(int cpu, struct work_struct *work);
++void *dev_get_drvdata(const struct device *dev);
++void dev_set_drvdata(struct device *dev, void *data);
++int printk(const char *fmt, ...);
++
+ /* 2.6.36 had `extern const struct cpumask *const cpu_online_mask;` as a real
+  * variable; 6.12 made it a macro over __cpu_online_mask. */
+ const struct cpumask *const cpu_online_mask = (const struct cpumask *)&__cpu_online_mask;

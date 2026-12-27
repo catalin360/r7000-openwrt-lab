@@ -1,6 +1,6 @@
 # Opt-in R7000 5 GHz boot service
 
-This is a board-specific userspace loader for the experimental Broadcom driver. The kernel module stays unchanged. Use only on an isolated, wired lab R7000 in Romania with the matching European factory profile. The AP joins br-lan, giving authenticated clients LAN access. The 2.4 GHz radio stays down. This is separate from LuCI and netifd wireless management.
+This is a board-specific userspace loader for the experimental Broadcom driver. The kernel module stays unchanged. Use only on an isolated, wired lab R7000 in Romania with the matching European factory profile. The AP joins br-lan, giving authenticated clients LAN access. The 2.4 GHz radio stays down unless dual mode is explicitly enabled. This is separate from LuCI and netifd wireless management.
 
 ## Why the first country setting matters
 
@@ -27,6 +27,14 @@ The loader checks OpenWrt r33553-be3d18fc70 and Linux 6.12.122. Prepare a root-o
 | psk | Private WPA2 passphrase, 8 to 63 printable ASCII bytes, mode 0600, no trailing newline |
 
 The archive includes userspace/uclibc-compat/wl, userspace/uclibc-compat/uclibc.so, userspace/eapd/eapd, userspace/nas/nas, vendor/libshared/libshared.so and vendor/libnvram/libnvram.so. Keep executable permissions. The loader replaces the extracted NVRAM library with the lab build before use. The project does not distribute proprietary artifacts. Keep secrets out of Git and logs.
+
+## Optional dual-radio mode
+
+Patch 04 extends the same loader. The 5 GHz configuration remains in ssid and psk. To add 2.4 GHz, put a distinct network name in ssid24 and its passphrase in psk24 using the same formats and permissions. Create an empty dual file in the bundle directory and boot cleanly. Remove dual before the next boot to return to 5 GHz only.
+
+The loader verifies both PCI domains. The factory 2.4 GHz address on the tested unit matches the LAN bridge. With that radio off, the loader assigns it a locally administered address and verifies the driver sees it. Both APs use RO/4 and WPA2-Personal with AES. Both are attached to the same trusted LAN. This configuration does not isolate wireless clients from LAN resources.
+
+The boot checks require both BSSes and the expected widths in dual mode. A partial failure stops the managed APs. Keep wired access available. Inspect the startup log before clearing the guard.
 
 ## Enable and check
 
@@ -59,6 +67,17 @@ rm -f /opt/r7000/ro4/enabled
 
 The module remains resident until reboot. Rebuild and validate the bundle for firmware changes. A sysupgrade or factory reset may remove the loader and local files. Do not restore an old module onto a new kernel.
 
-## Validation
+## Earlier validation with 5 GHz only
 
 Two consecutive controlled reboots of the original R7000 restored wired SSH and automatic 5 GHz operation on channel 36 at 80 MHz. After each boot the driver reported RO/4, the BSS was up, and the startup marker had cleared. An independent laptop scan confirmed 802.11ac, channel 36 and WPA2-Personal with CCMP after the second boot. No client throughput test was performed during these two boot checks. The scripts extracted by applying the three patches to the upstream revision matched the deployed scripts byte for byte.
+
+## Dual-radio boot validation
+
+The opt-in dual loader started both radios after a controlled reboot of the R7000. An independent laptop scan confirmed two distinct BSSIDs, WPA2-Personal and CCMP. One phone joined each network in succession, authenticated and received a DHCP lease on each band. Both radios stayed up throughout. The test used the boot defaults, a wired Gigabit Ethernet computer, four TCP streams and 20 seconds per direction. The client was the iPerf3 server. Rates are receiver averages relative to the phone.
+
+| Band | Primary channel | Width | Download | Upload | Change in txnobuf |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2.4 GHz | 6 | 20 MHz | 44.1 Mbit/s | 58.9 Mbit/s | 115 |
+| 5 GHz | 36 | 80 MHz | 306 Mbit/s | 334 Mbit/s | 0 |
+
+All three instrumented descriptor failure counters stayed at zero. The 2.4 GHz AMPDU watchdog cleared one stalled aggregation session after the client switched bands. On 5 GHz one receive error was recorded. Two of the first fourteen pings timed out, followed by ten successful replies after traffic stopped. These were short functional checks. Simultaneous traffic from independent clients and long-term stability remain untested.

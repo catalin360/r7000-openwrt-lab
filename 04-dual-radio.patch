@@ -1,0 +1,216 @@
+--- a/files/usr/lib/broadcom-wl/r7000-ro4
++++ b/files/usr/lib/broadcom-wl/r7000-ro4
+@@ -6,15 +6,22 @@
+ runtime=/tmp/radio
+ pending=$bundle/starting
+ pci=/sys/bus/pci/drivers/bcma-pci-bridge
++iface=eth4
++radios=eth4
++[ ! -f "$bundle/dual" ] || radios="eth3 eth4"
+ devices="0000:01:00.0 0001:01:00.0"
+ 
+ w() {
+-    /lib/ld-musl-arm.so.1 "$runtime/userspace/uclibc-compat/wl" -i eth4 "$@"
++    /lib/ld-musl-arm.so.1 "$runtime/userspace/uclibc-compat/wl" -i "$iface" "$@"
+ }
+ 
+ check_radio() {
+     w country | grep -Fq '(RO/4)'
+-    w chanspec | grep -q '^36/80 '
++    if [ "$iface" = eth3 ]; then
++        w chanspec | grep -q '^6 '
++    else
++        w chanspec | grep -q '^36/80 '
++    fi
+ }
+ 
+ configure_radio() {
+@@ -25,6 +32,25 @@
+     w country RO/4
+     w down
+     w country | grep -Fq '(RO/4)'
++    if [ "$iface" = eth3 ]; then
++        # The stock 2.4 GHz MAC coincides with br-lan on this board.
++        w radio off
++        w down
++        local_mac=$(sed 's/^../02/' /sys/class/net/eth3/address)
++        [ "$local_mac" != "$(cat /sys/class/net/br-lan/address)" ]
++        [ "$local_mac" != "$(cat /sys/class/net/eth4/address)" ]
++        ip link set eth3 address "$local_mac"
++        w cur_etheraddr | grep -iq "$local_mac"
++        w radio on
++        w down
++        w ap 1
++        w band b
++        w nmode -1
++        w bw_cap 2g 1
++        w chanspec 6
++        check_radio
++        return
++    fi
+     w ap 1
+     w band a
+     w nmode -1
+@@ -38,10 +64,13 @@
+     trap - EXIT
+     set +e
+     if [ -f "$runtime/owned" ]; then
+-        brctl delif br-lan eth4 2>/dev/null
+-        w bss down
+-        w down
+-        ip link set eth4 down
++        for iface in eth4 eth3; do
++            [ -f "$runtime/$iface.owned" ] || continue
++            brctl delif br-lan "$iface" 2>/dev/null
++            w bss down
++            w down
++            ip link set "$iface" down
++        done
+         for proc in nas eapd; do
+             for pid in $(pidof "$proc"); do
+                 if [ "$(readlink "/proc/$pid/cwd")" = "$runtime" ]; then
+@@ -49,7 +78,7 @@
+                 fi
+             done
+         done
+-        rm -f "$runtime/nv/libnvram/wl1_wpa_psk" "$runtime/nv/libnvram.override/wl1_wpa_psk" "$runtime/ready"
++        rm -f "$runtime"/nv/libnvram*/wl[01]_wpa_psk "$runtime/ready"
+     fi
+ }
+ 
+@@ -58,6 +87,42 @@
+     cd "$runtime"
+     export LD_LIBRARY_PATH="$PWD/userspace/uclibc-compat:$PWD/vendor/libshared:$PWD/vendor/libnvram"
+     cleanup
++}
++
++prepare_ap() {
++    echo "Preparing $iface"
++    touch "$iface.owned"
++    configure_radio
++    if [ "$iface" = eth3 ]; then
++        unit=0 name=$ssid24 secret=psk24 channel=6 mask=1
++    else
++        unit=1 name=$ssid secret=psk channel=36/80 mask=7
++    fi
++    for dir in nv/libnvram nv/libnvram.override; do
++        for item in lan_ifname=br-lan lan_ifnames="$radios" wl${unit}_unit=$unit wl${unit}_ifname=$iface \
++            wl${unit}_hwaddr="$(cat /sys/class/net/"$iface"/address)" wl${unit}_ssid="$name" wl${unit}_mode=ap \
++            wl${unit}_akm=psk2 wl${unit}_crypto=aes wl${unit}_wep=disabled wl${unit}_auth=0 wl${unit}_auth_mode=none \
++            wl${unit}_radio=1 wl${unit}_bss_enabled=1 wl${unit}_wpa_gtk_rekey=3600 wl${unit}_country_code=RO \
++            wl${unit}_country_rev=4 wl${unit}_chanspec=$channel wl${unit}_bw_cap=$mask; do
++            printf %s "${item#*=}" >"$dir/${item%%=*}"
++        done
++        cp "$bundle/$secret" "$dir/wl${unit}_wpa_psk"
++    done
++    echo "Configuring WPA2 and channel $channel"
++    w wsec 4
++    w wpa_auth 128
++    w txpwr1 -d 10
++    ip link set "$iface" up
++    w up
++    w txpwr1 -d 10
++    w wsec 4
++    w wpa_auth 128
++    w ssid "$name"
++    if [ "$iface" = eth4 ]; then w frameburst 1; fi
++    check_radio
++    [ "$(w wsec)" = 4 ]
++    w wpa_auth | grep -q '0x80 WPA2-PSK'
++    w txpwr1 | grep -q '10.0 dbm.*Override is Off'
+ }
+ 
+ start_radio() {
+@@ -77,6 +142,13 @@
+     [ "$len" -ge 8 ] && [ "$len" -le 63 ] || return 1
+     ssid=$(cat ssid)
+     [ -n "$ssid" ] && [ "${#ssid}" -le 32 ] || return 1
++    if [ -f dual ]; then
++        [ ! -e /sys/class/net/eth3 ]
++        len=$(wc -c <psk24)
++        [ "$len" -ge 8 ] && [ "$len" -le 63 ] || return 1
++        ssid24=$(cat ssid24)
++        [ -n "$ssid24" ] && [ "${#ssid24}" -le 32 ] || return 1
++    fi
+     for d in $devices; do
+         [ "$(cat "$pci/$d/vendor")" = 0x14e4 ]
+         [ "$(cat "$pci/$d/device")" = 0x4360 ]
+@@ -95,35 +167,13 @@
+     insmod "$bundle/wl.ko"
+     [ "$(basename "$(readlink -f /sys/class/net/eth4/device)")" = 0001:01:00.0 ]
+     touch owned
+-    configure_radio
+-    for dir in nv/libnvram nv/libnvram.override; do
+-        for item in lan_ifname=br-lan lan_ifnames=eth4 wl1_unit=1 wl1_ifname=eth4 \
+-            wl1_hwaddr="$(cat /sys/class/net/eth4/address)" wl1_ssid="$ssid" wl1_mode=ap \
+-            wl1_akm=psk2 wl1_crypto=aes wl1_wep=disabled wl1_auth=0 wl1_auth_mode=none \
+-            wl1_radio=1 wl1_bss_enabled=1 wl1_wpa_gtk_rekey=3600 wl1_country_code=RO \
+-            wl1_country_rev=4 wl1_chanspec=36/80 wl1_bw_cap=7; do
+-            printf %s "${item#*=}" >"$dir/${item%%=*}"
+-        done
+-        cp "$bundle/psk" "$dir/wl1_wpa_psk"
+-    done
+-    echo "Configuring WPA2 and channel 36/80"
+-    w wsec 4
+-    w wpa_auth 128
+-    w txpwr1 -d 10
+-    ip link set eth4 up
+-    w up
+-    w txpwr1 -d 10
+-    w wsec 4
+-    w wpa_auth 128
+-    w ssid "$ssid"
+-    w frameburst 1
+-    check_radio
+-    [ "$(w wsec)" = 4 ]
+-    w wpa_auth | grep -q '0x80 WPA2-PSK'
+-    w txpwr1 | grep -q '10.0 dbm.*Override is Off'
++    if [ -f "$bundle/dual" ]; then
++        [ "$(basename "$(readlink -f /sys/class/net/eth3/device)")" = 0000:01:00.0 ]
++    fi
++    for iface in $radios; do prepare_ap; done
+     echo "Starting authentication on br-lan"
+-    brctl addif br-lan eth4
+-    setsid userspace/eapd/eapd -nas eth4 </dev/null >eapd.log 2>&1 &
++    for iface in $radios; do brctl addif br-lan "$iface"; done
++    setsid userspace/eapd/eapd -nas $radios </dev/null >eapd.log 2>&1 &
+     sleep 1
+     setsid userspace/nas/nas </dev/null >nas.log 2>&1 &
+     sleep 3
+@@ -134,20 +184,26 @@
+         done
+         [ "$found" = 1 ]
+     done
+-    echo "Checking AP state"
+-    check_radio
+-    [ "$(w bss)" = up ]
+-    w status | grep -q '80MHz'
+-    [ "$(w wsec)" = 4 ]
+-    w wpa_auth | grep -q '0x80 WPA2-PSK'
+-    w country
+-    w chanspec
+-    w txpwr1
++    for iface in $radios; do
++        echo "Checking $iface"
++        check_radio
++        [ "$(w bss)" = up ]
++        if [ "$iface" = eth4 ]; then
++            w status | grep -q '80MHz'
++        else
++            w status | grep -q '20MHz'
++        fi
++        [ "$(w wsec)" = 4 ]
++        w wpa_auth | grep -q '0x80 WPA2-PSK'
++        w country
++        w chanspec
++        w txpwr1
++    done
+     touch ready
+     rm -f "$pending"
+     sync
+     trap - EXIT
+-    logger -t r7000-ro4 "5 GHz ready on channel 36/80 (RO/4)"
++    logger -t r7000-ro4 "APs ready on $radios (RO/4)"
+ }
+ 
+ case "${1:-}" in

@@ -1,0 +1,13 @@
+{
+	"admin/network/r7000-wifi": {
+		"title": "Wireless",
+		"order": 15,
+		"action": {
+			"type": "view",
+			"path": "r7000/wifi"
+		},
+		"depends": {
+			"acl": [ "luci-app-r7000-wifi" ]
+		}
+	}
+}

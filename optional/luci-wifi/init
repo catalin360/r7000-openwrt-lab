@@ -1,0 +1,34 @@
+#!/bin/sh /etc/rc.common
+START=99
+STOP=10
+start() {
+    [ -f /opt/r7000/ro4/enabled ] || return 0
+    [ -f /tmp/radio/ready ] && return 0
+    umask 077
+    before=$(cat /opt/r7000/ro4/trial 2>/dev/null)
+    /usr/lib/broadcom-wl/r7000-ro4 start >/tmp/r7000-ro4.log 2>&1
+    # The loader removes "trial" when the new settings work or are taken back.
+    # Still there after their first start: restart once, and the loader then
+    # restores the previous ones. "before" makes a restart loop impossible.
+    if [ "$before" = new ] && [ "$(cat /opt/r7000/ro4/trial 2>/dev/null)" = started ]; then
+        logger -t r7000-ro4 "New Wi-Fi settings failed, restarting once to restore"
+        sync
+        reboot
+    fi
+}
+
+boot() {
+    m=/opt/r7000/ro4/starting
+    old=no
+    [ ! -e "$m" ] && [ ! -e /opt/r7000/ro4/trial ] || old=yes
+    start
+    if [ "$old" = no ] && [ -f "$m" ] && [ ! -f /tmp/radio/ready ]; then
+        (umask 077; { cat /tmp/r7000-ro4.log; dmesg | tail -n 200; } >/opt/r7000/ro4/last-failure.log)
+        sync
+        reboot
+    fi
+}
+stop() {
+    [ -f /tmp/radio/owned ] || return 0
+    /usr/lib/broadcom-wl/r7000-ro4 stop
+}

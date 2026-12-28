@@ -63,3 +63,7 @@ Use a clean build for the log audit. The legacy object and kernel disagree on wc
 ## Attribution
 
 See [NOTICE](NOTICE) and the original source headers. Preserve the upstream license and individual file terms. The Broadcom object retains its proprietary module license. No rights to redistribute vendor binaries are granted here.
+
+## Wireless settings in LuCI
+
+The optional [dual-band Wi-Fi page](optional/luci-wifi/README.md) adds independent or synchronized profiles to the Beta 1 RO/4 loader. It is installed separately from the driver.

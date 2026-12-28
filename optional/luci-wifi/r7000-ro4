@@ -1,0 +1,292 @@
+#!/bin/sh
+# R7000 only. This loader owns the two PCI radios on a cold lab boot.
+set -eu
+umask 077
+bundle=/opt/r7000/ro4
+runtime=/tmp/radio
+pending=$bundle/starting
+pci=/sys/bus/pci/drivers/bcma-pci-bridge
+iface=eth4
+radios=
+channel24=6
+channel5=36
+settings="ssid psk ssid24 psk24 dual no5 channel24 channel5 width24 width5 power24 power5 tid24 tid5 separate"
+devices="0000:01:00.0 0001:01:00.0"
+
+w() {
+    /lib/ld-musl-arm.so.1 "$runtime/userspace/uclibc-compat/wl" -i "$iface" "$@"
+}
+
+check_radio() {
+    w country | grep -Fq '(RO/4)'
+    if [ "$iface" = eth3 ]; then
+        w chanspec | grep -q "^$spec24 "
+    else
+        w chanspec | grep -q "^$spec5 "
+    fi
+}
+
+configure_radio() {
+    # Changing only the revision after RO/0 can leave the old channel list.
+    [ "$(w isup)" = 0 ]
+    w country | grep -Fq '(EU/66)'
+    echo "Selecting RO/4 on first initialization"
+    w country RO/4
+    w down
+    w country | grep -Fq '(RO/4)'
+    if [ "$iface" = eth3 ]; then
+        # The stock 2.4 GHz MAC coincides with br-lan on this board.
+        w radio off
+        w down
+        local_mac=$(sed 's/^../02/' /sys/class/net/eth3/address)
+        [ "$local_mac" != "$(cat /sys/class/net/br-lan/address)" ]
+        [ "$local_mac" != "$(cat /sys/class/net/eth4/address)" ]
+        ip link set eth3 address "$local_mac"
+        w cur_etheraddr | grep -iq "$local_mac"
+        w radio on
+        w down
+        w ap 1
+        w band b
+        w nmode -1
+        w bw_cap 2g "$cap24"
+        w chanspec "$spec24"
+        check_radio
+        return
+    fi
+    w ap 1
+    w band a
+    w nmode -1
+    w bw_cap 5g "$cap5"
+    w chanspecs -b 5 -w "$width5" | grep -q "^$spec5 "
+    w chanspec "$spec5"
+    check_radio
+}
+
+cleanup() {
+    trap - EXIT
+    set +e
+    if [ -f "$runtime/owned" ]; then
+        for iface in eth4 eth3; do
+            [ -f "$runtime/$iface.owned" ] || continue
+            brctl delif br-lan "$iface" 2>/dev/null
+            w bss down
+            w down
+            ip link set "$iface" down
+        done
+        for proc in nas eapd; do
+            for pid in $(pidof "$proc"); do
+                if [ "$(readlink "/proc/$pid/cwd")" = "$runtime" ]; then
+                    kill "$pid"
+                fi
+            done
+        done
+        rm -f "$runtime"/nv/libnvram*/wl[01]_wpa_psk "$runtime/ready"
+    fi
+}
+
+stop_radio() {
+    [ -f "$runtime/owned" ] || return 0
+    cd "$runtime"
+    export LD_LIBRARY_PATH="$PWD/userspace/uclibc-compat:$PWD/vendor/libshared:$PWD/vendor/libnvram"
+    cleanup
+}
+
+prepare_ap() {
+    echo "Preparing $iface"
+    touch "$iface.owned"
+    configure_radio
+    if [ "$iface" = eth3 ]; then
+        unit=0 name=$ssid24 secret=psk24 channel=$spec24 mask=$cap24 power=$power24 tid=$tid24
+    else
+        unit=1 name=$ssid secret=psk channel=$spec5 mask=$cap5 power=$power5 tid=$tid5
+    fi
+    for dir in nv/libnvram nv/libnvram.override; do
+        for item in lan_ifname=br-lan lan_ifnames="$radios" wl${unit}_unit=$unit wl${unit}_ifname=$iface \
+            wl${unit}_hwaddr="$(cat /sys/class/net/"$iface"/address)" wl${unit}_ssid="$name" wl${unit}_mode=ap \
+            wl${unit}_akm=psk2 wl${unit}_crypto=aes wl${unit}_wep=disabled wl${unit}_auth=0 wl${unit}_auth_mode=none \
+            wl${unit}_radio=1 wl${unit}_bss_enabled=1 wl${unit}_wpa_gtk_rekey=3600 wl${unit}_country_code=RO \
+            wl${unit}_country_rev=4 wl${unit}_chanspec=$channel wl${unit}_bw_cap=$mask; do
+            printf %s "${item#*=}" >"$dir/${item%%=*}"
+        done
+        cp "$bundle/$secret" "$dir/wl${unit}_wpa_psk"
+    done
+    echo "Configuring WPA2 and channel $channel"
+    w wsec 4
+    w wpa_auth 128
+    w txpwr1 -d "$power"
+    ip link set "$iface" up
+    w up
+    w txpwr1 -d "$power"
+    w wsec 4
+    w wpa_auth 128
+    w ssid "$name"
+    if [ "$iface" = eth4 ]; then w frameburst 1; fi
+    if ! w ampdu_tid 6 | grep -qx "AMPDU for tid 6: $tid"; then
+        w ampdu_tid 6 "$tid"
+        w ampdu_tid 6 | grep -qx "AMPDU for tid 6: $tid"
+    fi
+    check_radio
+    [ "$(w wsec)" = 4 ]
+    w wpa_auth | grep -q '0x80 WPA2-PSK'
+    w txpwr1 | grep -q "$power[.]0 dbm.*Override is Off"
+}
+
+# Settings saved by the LuCI page are on trial until one start succeeds.
+# "new": not tried yet. "started": the last start with them did not finish.
+check_trial() {
+    [ -f "$bundle/trial" ] && [ ! -e /sys/module/wl ] || return 0
+    if [ "$(cat "$bundle/trial")" != started ]; then
+        echo started >"$bundle/trial"
+        sync
+        return 0
+    fi
+    if [ ! -s "$bundle/prev/ssid" ] || [ ! -s "$bundle/prev/psk" ]; then
+        echo "New settings failed and there is nothing to restore."
+        return 1
+    fi
+    echo "New settings failed. Restoring the previous ones."
+    for f in $settings; do
+        if [ -f "$bundle/prev/$f" ]; then
+            cp -p "$bundle/prev/$f" "$bundle/$f.new"
+            mv "$bundle/$f.new" "$bundle/$f"
+        else
+            rm -f "$bundle/$f"
+        fi
+    done
+    sync
+    rm -f "$pending" "$bundle/trial"
+    sync
+    touch /tmp/r7000-wifi.restored
+    logger -t r7000-ro4 "New Wi-Fi settings failed, previous ones restored"
+}
+
+# Missing files mean the tested defaults: channels 6 and 36/80, 5 GHz on.
+read_settings() {
+    if [ -f "$bundle/channel24" ]; then channel24=$(cat "$bundle/channel24"); fi
+    if [ -f "$bundle/channel5" ]; then channel5=$(cat "$bundle/channel5"); fi
+    number() {
+        if [ -f "$bundle/$1" ]; then cat "$bundle/$1"; else echo "$2"; fi
+    }
+    width24=$(number width24 20); width5=$(number width5 80)
+    power24=$(number power24 10); power5=$(number power5 10)
+    tid24=$(number tid24 0); tid5=$(number tid5 1)
+    for p in "$power24" "$power5"; do case "$p" in 5|6|7|8|9|10) ;; *) return 1;; esac; done
+    case "$tid24$tid5" in 00|01|10|11) ;; *) return 1;; esac
+    spec24=$channel24; cap24=1
+    case "$width24" in
+        20) ;;
+        40) cap24=3; if [ "$channel24" -le 7 ]; then spec24=${channel24}l; else spec24=${channel24}u; fi ;;
+        *) return 1 ;;
+    esac
+    case "$width5" in
+        20) spec5=$channel5; cap5=1 ;;
+        40) cap5=3; case "$channel5" in 36|44) spec5=${channel5}l ;; *) spec5=${channel5}u ;; esac ;;
+        80) spec5=$channel5/80; cap5=7 ;;
+        *) return 1 ;;
+    esac
+    case "$channel24" in [1-9]|1[0-3]) ;; *) echo "Bad 2.4 GHz channel"; return 1 ;; esac
+    case "$channel5" in 36|40|44|48) ;; *) echo "Bad 5 GHz channel"; return 1 ;; esac
+    if [ -f "$bundle/dual" ]; then radios=eth3; fi
+    if [ ! -f "$bundle/no5" ]; then radios="${radios:+$radios }eth4"; fi
+}
+
+start_radio() {
+    [ -f "$bundle/enabled" ] || return 0
+    [ "$(cat /tmp/sysinfo/board_name)" = netgear,r7000 ]
+    [ "$(uname -r)" = 6.12.122 ]
+    grep -qx "DISTRIB_REVISION='r33553-be3d18fc70'" /etc/openwrt_release
+    check_trial
+    read_settings
+    if [ -z "$radios" ]; then
+        echo "Both radios are switched off"
+        rm -f "$bundle/trial"
+        return 0
+    fi
+    tries=0
+    if [ -e "$pending" ]; then
+        tries=$(cat "$pending")
+        [ "$tries" = 2 ] || tries=1
+    fi
+    [ "$tries" -lt 2 ] || { echo "Previous startup incomplete twice"; return 1; }
+    [ ! -e /sys/module/wl ]
+    [ -d /sys/class/net/br-lan/bridge ]
+    [ ! -e /sys/class/net/eth4 ]
+    [ ! -e "$runtime" ]
+    cd "$bundle"
+    sha256sum -c SHA256SUMS
+    [ -f psk ] && [ -f ssid ] || return 1
+    len=$(wc -c <psk)
+    [ "$len" -ge 8 ] && [ "$len" -le 63 ] || return 1
+    ssid=$(cat ssid)
+    [ -n "$ssid" ] && [ "${#ssid}" -le 32 ] || return 1
+    if [ -f dual ]; then
+        [ ! -e /sys/class/net/eth3 ]
+        len=$(wc -c <psk24)
+        [ "$len" -ge 8 ] && [ "$len" -le 63 ] || return 1
+        ssid24=$(cat ssid24)
+        [ -n "$ssid24" ] && [ "${#ssid24}" -le 32 ] || return 1
+    fi
+    for d in $devices; do
+        [ "$(cat "$pci/$d/vendor")" = 0x14e4 ]
+        [ "$(cat "$pci/$d/device")" = 0x4360 ]
+    done
+    mkdir -m 700 "$runtime"
+    cd "$runtime"
+    mkdir -p nv/libnvram nv/libnvram.override
+    tar -xzf "$bundle/radio-tools.tgz"
+    cp "$bundle/libnvram-lab.so" vendor/libnvram/libnvram.so
+    export LD_LIBRARY_PATH="$PWD/userspace/uclibc-compat:$PWD/vendor/libshared:$PWD/vendor/libnvram"
+    trap 'cleanup; logger -t r7000-ro4 "Startup failed. Check /tmp/r7000-ro4.log"' EXIT
+    echo $((tries + 1)) >"$pending.new"
+    sync
+    mv "$pending.new" "$pending"
+    sync
+    for d in $devices; do echo "$d" >"$pci/unbind"; done
+    echo "Loading diagnostic module"
+    insmod "$bundle/wl.ko"
+    [ "$(basename "$(readlink -f /sys/class/net/eth4/device)")" = 0001:01:00.0 ]
+    touch owned
+    if [ -f "$bundle/dual" ]; then
+        [ "$(basename "$(readlink -f /sys/class/net/eth3/device)")" = 0000:01:00.0 ]
+    fi
+    for iface in $radios; do prepare_ap; done
+    echo "Starting authentication on br-lan"
+    for iface in $radios; do brctl addif br-lan "$iface"; done
+    setsid userspace/eapd/eapd -nas $radios </dev/null >eapd.log 2>&1 &
+    sleep 1
+    setsid userspace/nas/nas </dev/null >nas.log 2>&1 &
+    sleep 3
+    for proc in eapd nas; do
+        found=0
+        for pid in $(pidof "$proc"); do
+            if [ "$(readlink "/proc/$pid/cwd")" = "$runtime" ]; then found=1; fi
+        done
+        [ "$found" = 1 ]
+    done
+    for iface in $radios; do
+        echo "Checking $iface"
+        check_radio
+        [ "$(w bss)" = up ]
+        if [ "$iface" = eth4 ]; then
+            w status | grep -q "${width5}MHz"
+        else
+            w status | grep -q "${width24}MHz"
+        fi
+        [ "$(w wsec)" = 4 ]
+        w wpa_auth | grep -q '0x80 WPA2-PSK'
+        w country
+        w chanspec
+        w txpwr1
+    done
+    touch ready
+    rm -f "$pending" "$bundle/trial"
+    sync
+    trap - EXIT
+    logger -t r7000-ro4 "APs ready on $radios (RO/4)"
+}
+
+case "${1:-}" in
+    start) start_radio ;;
+    stop) stop_radio ;;
+    *) exit 2 ;;
+esac

@@ -1,0 +1,15 @@
+{
+	"luci-app-r7000-wifi": {
+		"description": "Grant access to the R7000 Wi-Fi page",
+		"read": {
+			"ubus": {
+				"r7000.wifi": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"r7000.wifi": [ "get_key", "save", "restart" ]
+			}
+		}
+	}
+}

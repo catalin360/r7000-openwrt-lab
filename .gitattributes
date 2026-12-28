@@ -1,3 +1,4 @@
 *.patch -text
 *.sh text eol=lf
 *.init text eol=lf
+optional/luci-wifi/* text eol=lf

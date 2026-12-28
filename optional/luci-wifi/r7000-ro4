@@ -29,7 +29,7 @@ check_radio() {
 configure_radio() {
     # Changing only the revision after RO/0 can leave the old channel list.
     [ "$(w isup)" = 0 ]
-    w country | grep -Fq '(EU/66)'
+    w country | grep -Eq '^(DE [(]E0/0[)] |[A-Z]{2} [(]EU/66[)] )'
     echo "Selecting RO/4 on first initialization"
     w country RO/4
     w down

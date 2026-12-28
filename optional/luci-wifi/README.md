@@ -19,3 +19,7 @@ To undo the installation before changing settings, run `sh restore.sh` in the pr
 ## Tests
 
 Run `node test_backend.mjs` with Node 22 or newer and `sh test_loader.sh` from this directory. The offline tests simulate ucode and hardware. On one R7000, both radios started with synchronized settings. Separate credentials survived a LuCI reload and a blank password save, then synchronization was verified. Client authentication after a split-profile reboot remains unverified.
+
+## Second board check
+
+A second original R7000 reported DE (E0/0) on both radios before initialization. The first boot guard stopped both radios. With both down, the driver accepted RO/4 and listed channel 6 at 20 MHz and channel 36 at 80 MHz. The updated loader recognizes this additional factory profile and still verifies RO/4, channel, width and transmit power. After a cold driver start on reboot, both WPA2 BSSes came up with the synchronized profile and 10 dBm. This check covers startup only. It does not establish multi-client stability or PPPoE performance.

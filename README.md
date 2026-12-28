@@ -67,3 +67,20 @@ See [NOTICE](NOTICE) and the original source headers. Preserve the upstream lice
 ## Wireless settings in LuCI
 
 The optional [dual-band Wi-Fi page](optional/luci-wifi/README.md) adds independent or synchronized profiles to the Beta 1 RO/4 loader. It is installed separately from the driver.
+
+## Fresh dual-band installation from a working lab router
+
+Use [the installer](optional/install-r7000.sh) on a fresh original R7000 with the matching passive lab image, LuCI, an administrator password, a working clock, HTTPS access to GitHub and wired management. This is for use in Romania. Back up the target first. The script does not flash firmware. Use distinct subnets and ensure the target can reach the source over SSH. Check its host fingerprint independently before accepting it. No SSH agent forwarding is needed.
+
+Run in an interactive root shell on the target. Replace the documentation address below with the source router's reachable address.
+
+```sh
+SRC=192.0.2.1
+ssh "root@$SRC" 'cd /opt/r7000/ro4 && sha256sum -c SHA256SUMS'
+cd /tmp
+wget -O install-r7000.sh https://raw.githubusercontent.com/catalin360/r7000-openwrt-lab/main/optional/install-r7000.sh
+sh install-r7000.sh --check "$SRC"
+sh install-r7000.sh --install "$SRC"
+```
+
+Check mode downloads the pinned public files and verifies the three private files without installing. Use --check local on a provisioned source, or supply an absolute source directory on the target. Each SSH transfer may prompt separately. No source credentials or calibration files are copied. The target asks for a new common Wi-Fi name and password. Type INSTALL to start both radios. Automatic startup is enabled after the first successful start. Sign in again to change individual profiles in Network > Wireless. The installer refuses existing installations. After an interrupted install, inspect the files and startup log before retrying.

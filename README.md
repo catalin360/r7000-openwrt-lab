@@ -13,6 +13,8 @@ Experimental downstream patches for [Northstar Broadcom Revival](https://github.
 | Driver | Broadcom 6.37.14.126 with the upstream compatibility layer |
 | Radio tests | 2.4 GHz channel 6 and 5 GHz channel 36, up to 80 MHz |
 
+[Optional Wake Shadow diagnostics and offline tests](optional/wake-shadow/README.md)
+
 ## What changed
 
 1. [Board support and DMA changes](01-r7000.patch) map radios by PCI domain, guard startup, preserve vendor module metadata, check ABI assumptions, track DMA mappings and reserve coherent descriptor memory during probe. The second radio had failed during RX ring allocation. Preallocating seven 32 KiB blocks per radio allowed both devices to bind in the lab.

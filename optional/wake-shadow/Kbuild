@@ -1,0 +1,1 @@
+obj-m := ba.o entry.o

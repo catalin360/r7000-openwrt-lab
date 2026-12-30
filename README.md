@@ -1,6 +1,8 @@
 # Netgear R7000 wireless lab for OpenWrt
 
-**[Beta 1 release notes and test evidence](BETA1.md)**
+**[Release candidate 1 - v0.1.0-rc.1](RC1.md)** | [Beta 1](BETA1.md)
+
+RC1 adds an optional [LuCI Performance page](optional/netopt/README.md), a [5 GHz transmit underflow guard](optional/tx-underflow/README.md) and [routed Wi-Fi tests](tests/netopt/README.md). The performance service can be evaluated independently. The driver experiment requires a specific private base module. The standard installer does not install these extensions.
 
 Experimental downstream patches for [Northstar Broadcom Revival](https://github.com/umair-gititall/northstar-broadcom-revival) by Umair. The goal is to make the two BCM4360 radios on the original R7000 usable under OpenWrt and understand their failure modes.
 

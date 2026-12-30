@@ -1,0 +1,7 @@
+{
+	"luci-app-r7000-netopt": {
+		"description": "Grant access to the R7000 performance page",
+		"read": { "ubus": { "r7000.netopt": [ "status" ] } },
+		"write": { "ubus": { "r7000.netopt": [ "set" ] } }
+	}
+}

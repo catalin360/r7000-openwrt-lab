@@ -2,3 +2,6 @@
 *.sh text eol=lf
 *.init text eol=lf
 optional/luci-wifi/* text eol=lf
+optional/netopt/* text eol=lf
+optional/tx-underflow/* text eol=lf
+tests/netopt/* text eol=lf

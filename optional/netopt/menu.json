@@ -1,0 +1,8 @@
+{
+	"admin/network/r7000-netopt": {
+		"title": "Performance",
+		"order": 16,
+		"action": { "type": "view", "path": "r7000/netopt" },
+		"depends": { "acl": [ "luci-app-r7000-netopt" ] }
+	}
+}

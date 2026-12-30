@@ -1,0 +1,5 @@
+#!/bin/sh /etc/rc.common
+# Chooses the Wi-Fi driver before r7000-ro4 (S99) loads it. See /opt/r7000/driver/driver.sh.
+START=96
+boot() { /bin/sh /opt/r7000/driver/driver.sh boot; }
+start() { :; }
